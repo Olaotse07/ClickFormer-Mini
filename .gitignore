@@ -1,0 +1,52 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local env
+.env
+.env.local
+
+# Data, audio caches, F0 caches, model weights, ONNX artifacts (never commit binaries)
+/data/
+/artifacts/
+/manifests/
+/checkpoints/
+/outputs/
+/onnx_exports/
+/f0_cache/
+/wandb/
+/lm/
+*.arpa
+*.klm
+*.json.gz
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.opus
+*.parquet
+*.arrow
+*.tar
+*.tar.gz
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.weights
+*.npy
+*.npz
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

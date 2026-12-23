@@ -1,0 +1,20 @@
+# Phase 2 Step 3: Anchored Text-Only TDT Predictor Adaptation (Dev-Gated)
+run_name: clickformer_mini_step3_text_adapt
+init_from_checkpoint: "checkpoints/step2_dual_mode/best.pt"
+tokenizer_path: "artifacts/tokenizer/sa2048.model"
+
+freeze_encoder: true
+freeze_ctc_head: true
+freeze_joiner: true
+train_predictor_only: true
+
+anchor:
+  l2_anchor_lambda: 0.05      # ||theta - theta_0||^2 prevents Predictor drift vs frozen Joiner
+  paired_audio_replay_ratio: 0.15  # Optional mixed paired audio-TDT batches
+
+training:
+  max_steps: 1500
+  lr: 2.0e-5
+  batch_size: 128
+  eval_every_steps: 250
+  max_monolingual_wer_regression: 0.002  # Strict dev-WER gate on offline & 320 ms streaming

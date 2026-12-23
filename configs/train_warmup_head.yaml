@@ -1,0 +1,42 @@
+# Phase 2 Step 1: Frozen-encoder + frozen Modules 1-3 head warmup (500-1,000 steps)
+run_name: clickformer_mini_step1_head_warmup
+model_id: "hf-audio/omniasr-ctc-300m-v2"
+tokenizer_path: "artifacts/tokenizer/sa2048.model"
+vocab_size: 2048
+
+freeze_backbone: true
+freeze_modules_1_to_3: true   # Keep alpha=0, pitch_gate=0, B_all=0 during head warmup
+
+model:
+  causal_pos_conv_kernel: 65
+  attention_sink_frames: 4
+  left_context_frames: 128
+  click_cnn_channels: 128
+  pitch_cnn_channels: 96
+  soft_moe_layers: [16, 17, 18, 19, 20, 21, 22, 23]
+  soft_moe_num_experts: 4
+  soft_moe_rank: 32
+  tdt_predictor_embed_dim: 384
+  tdt_predictor_hidden_dim: 384
+  tdt_predictor_layers: 2
+  tdt_joiner_dim: 512
+  tdt_durations: [0, 1, 2, 3, 4]
+
+loss:
+  w_tdt: 1.0
+  w_ctc: 0.3
+  w_f0: 0.0
+  lambda_reg: 0.0
+  lambda_bal: 0.0
+  lambda_mcr: 0.0
+
+training:
+  max_steps: 1000
+  max_audio_sec: 15.0
+  max_batch_seconds: 160.0
+  lr_heads: 5.0e-4
+  weight_decay: 0.01
+  warmup_steps: 100
+  precision: bf16
+  chunk_sampling:
+    full: 1.0

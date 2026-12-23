@@ -1,0 +1,83 @@
+# Protected 2,048 Click-Atomic Southern African SentencePiece Unigram config
+model_type: unigram
+vocab_size: 2048
+character_coverage: 1.0
+input_sentence_size: 2000000
+shuffle_input_sentence: true
+split_by_whitespace: true
+split_digits: true
+add_dummy_prefix: true
+normalization_rule_name: identity  # normalization handled deterministically in normalize.py
+
+# Reserved special token IDs (aligned with OmniASR + CTC/TDT conventions)
+# <blank>=0 also doubles as Predictor SOS; <eos>=2 reserved for optional Step-3 LM pass only
+special_tokens:
+  blank_id: 0
+  pad_id: 1
+  eos_id: 2
+  unk_id: 3
+
+# Indivisible user_defined_symbols (ordered longest-first; ONLY Khoekhoegowab Unicode clicks)
+# Zero cross-language collision with Latin-script languages!
+khoekhoe_click_effluxes:
+  - "ǀkh"
+  - "ǀg"
+  - "ǀh"
+  - "ǀn"
+  - "ǀ"
+  - "ǁkh"
+  - "ǁg"
+  - "ǁh"
+  - "ǁn"
+  - "ǁ"
+  - "ǃkh"
+  - "ǃg"
+  - "ǃh"
+  - "ǃn"
+  - "ǃ"
+  - "ǂkh"
+  - "ǂg"
+  - "ǂh"
+  - "ǂn"
+  - "ǂ"
+
+# Mergeable guaranteed click clusters (seeded/retained in Unigram vocab, NEVER user_defined_symbols)
+# Prevents shattering English/CS words like "uku-checka", "i-account", "function", "next"
+nguni_click_clusters:
+  - "ngc"
+  - "ngq"
+  - "ngx"
+  - "ch"
+  - "gc"
+  - "nc"
+  - "kc"
+  - "qh"
+  - "gq"
+  - "nq"
+  - "kq"
+  - "xh"
+  - "gx"
+  - "nx"
+  - "kx"
+  - "c"
+  - "q"
+  - "x"
+
+# Extra mergeable SA particles/morphemes guaranteed as fallback pieces
+guaranteed_sa_pieces:
+  - "'n"
+  - "tša"
+  - "uku"
+  - "ngi"
+  - "aba"
+
+# Guarantee 0% OOV across all 13 Southern African orthographies (mergeable required_chars)
+required_chars: "abcdefghijklmnopqrstuvwxyz'-ḓḽṋṱṅšâêîôûäëïöüáéíóúèàìòùāēīōū"
+
+# Low-hour Khoekhoegowab protection: exclude naq text from aggressive multi-syllable Unigram merges
+# (naq decodes via atomic 20 click effluxes + required chars / short stems)
+exclude_from_subword_merges:
+  - "naq"
+
+# Pretrained backbone for warm-starting matching CTC rows
+base_model_id: "hf-audio/omniasr-ctc-300m-v2"
