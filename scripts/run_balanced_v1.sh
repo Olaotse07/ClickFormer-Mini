@@ -40,12 +40,12 @@ case "${STAGE}" in
 
     "${PY}" scripts/download_and_ingest.py \
       --datasets ${DATASETS} \
-      --max-hours-swivuriso 20 \
-      --max-hours-nchlt 15 \
-      --max-hours-afrivoice 25 \
-      --max-hours-afr30s 20 \
-      --max-hours-librispeech 10 \
-      --max-hours-basis-conv 20 \
+      --max-hours-swivuriso 15 \
+      --max-hours-nchlt 12 \
+      --max-hours-afrivoice 20 \
+      --max-hours-afr30s 15 \
+      --max-hours-librispeech 8 \
+      --max-hours-basis-conv 4 \
       --audio-dir data/audio \
       --out-dir data/raw \
       --aug-dir data/aug

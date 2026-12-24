@@ -70,8 +70,13 @@ def _infer_ctc_text_and_conf(
 ) -> tuple[str, float, np.ndarray]:
     """Run single-utterance CTC forward returning `(decoded_text, mean_peak_conf, log_probs_np)`."""
     inputs = processor(wav_16k, sampling_rate=TARGET_SR, return_tensors="pt")
-    input_values = inputs["input_values"].to(device)
-    logits = model(input_values).logits[0].float()  # (T, V)
+    input_values = inputs["input_values"].to(device=device, dtype=model.dtype)
+    with torch.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=(device.type == "cuda" and model.dtype == torch.bfloat16),
+    ):
+        logits = model(input_values).logits[0].float()  # (T, V)
     log_probs = F.log_softmax(logits, dim=-1)
     probs = log_probs.exp()
     peak_probs, pred_ids = probs.max(dim=-1)
