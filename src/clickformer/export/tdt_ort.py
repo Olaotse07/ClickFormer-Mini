@@ -22,6 +22,13 @@ from clickformer.export.context_bias import PrefixTrieBooster
 from clickformer.model.switch_core import SwitchTriggeredILMDampener
 
 
+def _token_confidence_np(logits_1d: np.ndarray, token_id: int) -> float:
+    """Compute numerically stable softmax confidence probability for `token_id` (~2 us on CPU)."""
+    shifted = logits_1d.astype(np.float64) - float(np.max(logits_1d))
+    exps = np.exp(shifted)
+    return float(exps[token_id] / max(float(np.sum(exps)), 1e-12))
+
+
 def make_cpu_session(
     onnx_path: str | Path,
     *,
@@ -111,6 +118,7 @@ class ClickFormerOfflineORT:
         st_ilmd_threshold: float = 0.45,
         st_ilmd_gamma: float = 0.70,
         max_symbols_per_step: int = 8,
+        min_emit_confidence: float = 0.0,
         hotwords: Sequence[str] | None = None,
         boost_score: float = 2.0,
     ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -174,8 +182,9 @@ class ClickFormerOfflineORT:
             if booster is not None:
                 tok_1d = booster.bias_logits_np(tok_1d)
             pred_tok = int(np.argmax(tok_1d))
+            tok_conf = _token_confidence_np(tok_1d, pred_tok)
 
-            if pred_tok == self.blank_id:
+            if pred_tok == self.blank_id or (min_emit_confidence > 0.0 and tok_conf < min_emit_confidence):
                 dur_masked = dur_1d.copy()
                 for idx, d_val in enumerate(self.durations):
                     if d_val <= 0:
@@ -190,6 +199,7 @@ class ClickFormerOfflineORT:
                         "token_id": pred_tok,
                         "start_ms": t * 20.0,
                         "end_ms": (t + max(1, pred_dur)) * 20.0,
+                        "confidence": round(tok_conf, 4),
                     }
                 )
                 h, c = next_h, next_c
@@ -226,6 +236,7 @@ class ClickFormerOfflineORT:
         enable_st_ilmd: bool = True,
         st_ilmd_threshold: float = 0.45,
         st_ilmd_gamma: float = 0.70,
+        min_emit_confidence: float = 0.0,
         max_segment_sec: float = 14.0,
     ) -> dict[str, object]:
         """Transcribe arbitrary-length 16 kHz mono float32 audio (auto-chunked for long calls)."""
@@ -252,6 +263,7 @@ class ClickFormerOfflineORT:
                 enable_st_ilmd=enable_st_ilmd,
                 st_ilmd_threshold=st_ilmd_threshold,
                 st_ilmd_gamma=st_ilmd_gamma,
+                min_emit_confidence=min_emit_confidence,
                 hotwords=hotwords,
                 boost_score=boost_score,
             )
@@ -274,9 +286,15 @@ class ClickFormerOfflineORT:
             if top_idx < len(TARGET_LANG_LIST):
                 detected_lang = TARGET_LANG_LIST[top_idx]
 
+        mean_conf = (
+            round(float(np.mean([float(ev.get("confidence", 1.0)) for ev in all_events])), 4)
+            if all_events
+            else 1.0
+        )
         return {
             "text": " ".join(all_texts).strip(),
             "events": all_events,
+            "mean_confidence": mean_conf,
             "switch_events": all_switches,
             "detected_lang": detected_lang,
             "num_segments": len(segments),

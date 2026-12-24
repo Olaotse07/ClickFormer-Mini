@@ -362,18 +362,95 @@ def collate_clickformer_batch(items: Sequence[dict[str, object]]) -> dict[str, o
 
 @dataclass
 class LossWeights:
-    """Joint loss weights matching `configs/train_*.yaml` (including SWITCH-CORE Frame-LAL & CutMix)."""
+    """Joint loss weights matching `configs/train_*.yaml` (including SWITCH-CORE, InterCTC & FastEmit)."""
 
     w_tdt: float = 1.0
     w_ctc: float = 0.3
+    w_inter_ctc: float = 0.15
     w_f0: float = 0.15
     lambda_reg: float = 0.05
     lambda_bal: float = 0.01
     lambda_mcr: float = 0.25
     lambda_lal: float = 0.05
+    fastemit_lambda: float = 0.0
     mcr_temperature: float = 1.5
     latent_cutmix_prob: float = 0.0
     latent_cutmix_max_frames: int = 750
+
+
+class ModelWeightEMA:
+    """Zero-GPU-VRAM CPU-backed Polyak Exponential Moving Average of model weights.
+
+    Maintains FP32 shadow weights on CPU (saving ~1.3 GB on 24 GB RTX 4090s!) updated every
+    `update_every` steps with warmup ramp-in. Produces `latest_ema.pt` checkpoints with smoothed
+    generalization across noisy telephony and `Latent-CutMix` batches at zero inference cost.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        decay: float = 0.999,
+        warmup_steps: int = 1000,
+        update_every: int = 10,
+    ) -> None:
+        self.decay = float(decay)
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.update_every = max(1, int(update_every))
+        self.num_updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().to(device="cpu", dtype=torch.float32).clone()
+            for k, v in model.state_dict().items()
+            if v.is_floating_point()
+        }
+
+    def effective_decay(self, step: int) -> float:
+        if self.warmup_steps > 0 and step < self.warmup_steps:
+            # Standard ramp-in so early noisy steps never pollute the EMA shadow
+            ramp = float(step + 1) / float(self.warmup_steps + 10)
+            return min(self.decay, ramp)
+        # Scale decay cleanly for multi-step update cadence (`d_eff = decay ** update_every`)
+        return self.decay ** self.update_every
+
+    @torch.no_grad()
+    def update(self, model: nn.Module, step: int) -> bool:
+        if step % self.update_every != 0:
+            return False
+        d = self.effective_decay(step)
+        one_minus_d = 1.0 - d
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                src = v.detach().to(device="cpu", dtype=torch.float32)
+                self.shadow[k].mul_(d).add_(src, alpha=one_minus_d)
+        self.num_updates += 1
+        return True
+
+    def build_ema_state_dict(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        """Return a complete drop-in `state_dict` with EMA floating-point weights + live buffers."""
+        out: dict[str, torch.Tensor] = {}
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                out[k] = self.shadow[k].to(dtype=v.dtype).clone()
+            else:
+                out[k] = v.detach().cpu().clone()
+        return out
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "decay": self.decay,
+            "warmup_steps": self.warmup_steps,
+            "update_every": self.update_every,
+            "num_updates": self.num_updates,
+            "shadow": self.shadow,
+        }
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        self.num_updates = int(state.get("num_updates", 0))
+        loaded_shadow = state.get("shadow")
+        if isinstance(loaded_shadow, dict):
+            for k, v in loaded_shadow.items():
+                if k in self.shadow and isinstance(v, torch.Tensor):
+                    self.shadow[k] = v.detach().to(device="cpu", dtype=torch.float32).clone()
 
 
 def compute_clickformer_step_loss(
@@ -414,6 +491,7 @@ def compute_clickformer_step_loss(
     hidden: torch.Tensor = enc_out["encoder_out"]  # type: ignore[assignment]
     pre_hidden: torch.Tensor = enc_out["pre_transformer_hidden"]  # type: ignore[assignment]
     ctc_logits: torch.Tensor = enc_out["ctc_logits"]  # type: ignore[assignment]
+    inter_ctc_logits: torch.Tensor | None = enc_out.get("inter_ctc_logits")  # type: ignore[assignment]
     pitch_preds: torch.Tensor = enc_out["pitch_preds"]  # type: ignore[assignment]
     moe_gates: list[torch.Tensor] = enc_out["moe_gates"]  # type: ignore[assignment]
     moe_logits: list[torch.Tensor] = enc_out["moe_router_logits"]  # type: ignore[assignment]
@@ -445,23 +523,30 @@ def compute_clickformer_step_loss(
     total_loss = hidden.new_zeros(())
     metrics: dict[str, float] = {"latent_spliced": float(enc_out.get("num_latent_spliced", 0))}  # type: ignore[arg-type]
 
-    # 1. Primary TDT loss
+    # 1. Primary TDT loss (with optional streaming FastEmit latency control!)
     if weights.w_tdt > 0.0:
         tok_logits: torch.Tensor = enc_out["tdt_token_logits"]  # type: ignore[assignment]
         dur_logits: torch.Tensor = enc_out["tdt_duration_logits"]  # type: ignore[assignment]
+        # Apply FastEmit specifically on streaming chunk passes (or whenever enabled)
+        fe_lam = weights.fastemit_lambda if (chunk_size_frames is not None and weights.fastemit_lambda > 0.0) else 0.0
+        tdt_kwargs: dict[str, object] = {
+            "durations": raw_model.config.tdt_durations,
+            "blank_id": raw_model.config.blank_id,
+        }
+        if fe_lam > 0.0 and tdt_loss_fn is tdt_loss_batched:
+            tdt_kwargs["fastemit_lambda"] = fe_lam
         l_tdt = tdt_loss_fn(
             tok_logits.float(),
             dur_logits.float(),
             eff_targets,
             out_lens,
             eff_target_lengths,
-            durations=raw_model.config.tdt_durations,
-            blank_id=raw_model.config.blank_id,
+            **tdt_kwargs,
         )
         total_loss = total_loss + weights.w_tdt * l_tdt
         metrics["loss_tdt"] = float(l_tdt.detach().item())
 
-    # 2. Auxiliary 2,048 CTC loss (handles U=0 empty noise clips safely)
+    # 2. Auxiliary 2,048 CTC loss + Zero-Param Shared Intermediate CTC (Layer 12)
     if weights.w_ctc > 0.0:
         l_ctc = compute_ctc_loss_safe(
             ctc_logits.float(),
@@ -472,6 +557,17 @@ def compute_clickformer_step_loss(
         )
         total_loss = total_loss + weights.w_ctc * l_ctc
         metrics["loss_ctc"] = float(l_ctc.detach().item())
+
+    if weights.w_inter_ctc > 0.0 and inter_ctc_logits is not None:
+        l_inter_ctc = compute_ctc_loss_safe(
+            inter_ctc_logits.float(),
+            eff_targets,
+            out_lens,
+            eff_target_lengths,
+            blank_id=raw_model.config.blank_id,
+        )
+        total_loss = total_loss + weights.w_inter_ctc * l_inter_ctc
+        metrics["loss_inter_ctc"] = float(l_inter_ctc.detach().item())
 
     # 3. Clean-audio 50 Hz F0 / voicing distillation loss (Module 2, pre-CutMix Stage A frames)
     if weights.w_f0 > 0.0 and has_f0_mask.any():
@@ -677,13 +773,26 @@ class ClickFormerTrainer:
         self.loss_weights = LossWeights(
             w_tdt=float(loss_cfg.get("w_tdt", 1.0)),
             w_ctc=float(loss_cfg.get("w_ctc", 0.3)),
+            w_inter_ctc=float(loss_cfg.get("w_inter_ctc", 0.0)),
             w_f0=float(loss_cfg.get("w_f0", 0.0)),
             lambda_reg=float(loss_cfg.get("lambda_reg", 0.0)),
             lambda_bal=float(loss_cfg.get("lambda_bal", 0.0)),
             lambda_mcr=float(loss_cfg.get("lambda_mcr", 0.0)),
             lambda_lal=float(loss_cfg.get("lambda_lal", 0.0)),
+            fastemit_lambda=float(loss_cfg.get("fastemit_lambda", 0.0)),
             latent_cutmix_prob=float(switch_cfg.get("latent_cutmix_prob", 0.0)),
             latent_cutmix_max_frames=int(switch_cfg.get("latent_cutmix_max_frames", 750)),
+        )
+        ema_cfg: dict[str, object] = train_cfg.get("ema", {})  # type: ignore[assignment]
+        self.ema: ModelWeightEMA | None = (
+            ModelWeightEMA(
+                self.raw_model,
+                decay=float(ema_cfg.get("decay", 0.999)),
+                warmup_steps=int(ema_cfg.get("warmup_steps", 1000)),
+                update_every=int(ema_cfg.get("update_every", 10)),
+            )
+            if bool(ema_cfg.get("enabled", False)) and self.rank == 0
+            else None
         )
         self.global_step = 0
 
@@ -762,12 +871,34 @@ class ClickFormerTrainer:
                 "model_state_dict": self.raw_model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
             }
+            if self.ema is not None:
+                payload["ema_state_dict"] = self.ema.state_dict()
             if extra:
                 payload["extra"] = extra
             # Atomic write so a Colab disconnect mid-save never corrupts latest.pt!
             tmp_path = self.output_dir / f".{name}.tmp"
             torch.save(payload, tmp_path)
             tmp_path.replace(ckpt_path)
+
+            # Also emit a clean drop-in EMA checkpoint (`latest_ema.pt`) ready for Step 3 / Phase 3!
+            if self.ema is not None and self.ema.num_updates > 0 and name == "latest.pt":
+                ema_payload = {
+                    "global_step": self.global_step,
+                    "config": self.config,
+                    "model_config": self.raw_model.config.__dict__,
+                    "model_state_dict": self.ema.build_ema_state_dict(self.raw_model),
+                    "is_ema": True,
+                    "ema_num_updates": self.ema.num_updates,
+                }
+                ema_path = self.output_dir / "latest_ema.pt"
+                ema_tmp = self.output_dir / ".latest_ema.pt.tmp"
+                torch.save(ema_payload, ema_tmp)
+                ema_tmp.replace(ema_path)
+                if self.backup_dir is not None:
+                    b_ema = self.backup_dir / "latest_ema.pt"
+                    b_tmp = self.backup_dir / ".latest_ema.pt.tmp"
+                    shutil.copy2(ema_path, b_tmp)
+                    b_tmp.replace(b_ema)
 
             if self.backup_dir is not None:
                 backup_target = self.backup_dir / name
@@ -777,11 +908,13 @@ class ClickFormerTrainer:
         return ckpt_path
 
     def resume_from_checkpoint(self, checkpoint_path: str | Path) -> int:
-        """Restore exact model weights, optimizer state, and `global_step` for disconnect-safe resume."""
+        """Restore exact model weights, optimizer state, EMA shadow, and `global_step`."""
         ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
         self.raw_model.load_state_dict(ckpt["model_state_dict"], strict=True)
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if self.ema is not None and "ema_state_dict" in ckpt:
+            self.ema.load_state_dict(ckpt["ema_state_dict"])
         self.global_step = int(ckpt.get("global_step", 0))
         return self.global_step
 
@@ -838,6 +971,8 @@ class ClickFormerTrainer:
                 )
                 self.optimizer.step()
                 self.global_step += 1
+                if self.ema is not None:
+                    self.ema.update(self.raw_model, self.global_step)
 
                 metrics["step"] = float(self.global_step)
                 metrics["chunk_frames"] = float(chunk_frames or 0)
@@ -1010,6 +1145,11 @@ def build_model_from_yaml(cfg: dict[str, object]) -> ClickFormerMini:
         use_camel_lang_bias=bool(mcfg.get("use_camel_lang_bias", True)),
         predictor_reset_prob=float(mcfg.get("predictor_reset_prob", 0.15)),
         predictor_scale_min=float(mcfg.get("predictor_scale_min", 0.35)),
+        inter_ctc_layer=(
+            int(mcfg["inter_ctc_layer"])
+            if mcfg.get("inter_ctc_layer") is not None
+            else 12
+        ),
         vocab_size=int(cfg.get("vocab_size", 2048)),
         tdt_predictor_embed_dim=int(mcfg.get("tdt_predictor_embed_dim", 384)),
         tdt_predictor_hidden_dim=int(mcfg.get("tdt_predictor_hidden_dim", 384)),
@@ -1187,6 +1327,8 @@ def main() -> None:
         ClickFormerAugmentConfig(
             telephony=TelephonyAugmentConfig(prob=float(aug_cfg.get("telephony_8k_prob", 0.0))),
             musan_rir_prob=float(aug_cfg.get("musan_rir_prob", 0.0)),
+            mobile_codec_prob=float(aug_cfg.get("mobile_codec_prob", 0.0)),
+            packet_loss_prob=float(aug_cfg.get("packet_loss_prob", 0.0)),
             empty_noise_prob=float(aug_cfg.get("empty_noise_prob", 0.0)),
         ),
         musan_noise_paths=musan_wavs,

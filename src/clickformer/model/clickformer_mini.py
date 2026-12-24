@@ -89,6 +89,9 @@ class ClickFormerConfig:
     use_camel_lang_bias: bool = True
     predictor_reset_prob: float = 0.15
     predictor_scale_min: float = 0.35
+    # Zero-param Shared Intermediate CTC (`InterCTC`, PhoneticXEUS 2026) at mid Transformer layer
+    # Training-only regularizer (reuses `ctc_head` weights -> 0 extra params, stripped from ONNX!)
+    inter_ctc_layer: int | None = 12
     # Module 4: 2,048 SA Vocab + Hybrid CTC-TDT
     vocab_size: int = 2048
     tdt_predictor_embed_dim: int = 384
@@ -132,6 +135,7 @@ class ClickFormerConfig:
             use_camel_lang_bias=True,
             predictor_reset_prob=0.0,
             predictor_scale_min=1.0,
+            inter_ctc_layer=2,
             vocab_size=vocab_size,
             tdt_predictor_embed_dim=32,
             tdt_predictor_hidden_dim=32,
@@ -715,10 +719,18 @@ class ClickFormerMini(nn.Module):
 
         moe_gates_list: list[torch.Tensor] = []
         moe_logits_list: list[torch.Tensor] = []
-        for layer in self.layers:
+        inter_ctc_hidden: torch.Tensor | None = None
+        inter_idx = (
+            min(self.config.inter_ctc_layer, len(self.layers)) - 1
+            if (self.training and self.config.inter_ctc_layer is not None and self.config.inter_ctc_layer > 0)
+            else -1
+        )
+        for layer_idx, layer in enumerate(self.layers):
             # LayerDrop skip guard explicitly tied to BOTH Transformer layer AND its Soft-MoE block!
             if self.training and self.config.layerdrop > 0.0:
                 if float(torch.rand(()).item()) < self.config.layerdrop:
+                    if layer_idx == inter_idx:
+                        inter_ctc_hidden = hidden
                     continue
             if self.training and self.config.gradient_checkpointing and hidden.requires_grad:
                 def _layer_fn(h_in: torch.Tensor, _layer: ClickFormerEncoderLayer = layer) -> tuple[torch.Tensor, ...]:
@@ -737,6 +749,15 @@ class ClickFormerMini(nn.Module):
                 if gates is not None and r_logits is not None:
                     moe_gates_list.append(gates)
                     moe_logits_list.append(r_logits)
+
+            if layer_idx == inter_idx:
+                inter_ctc_hidden = hidden
+
+        inter_ctc_logits = (
+            self.heads.ctc_logits(self.final_dropout(self.layer_norm(inter_ctc_hidden)))
+            if inter_ctc_hidden is not None
+            else None
+        )
 
         hidden = self.final_dropout(self.layer_norm(hidden))
         regime_probs = (
@@ -757,6 +778,7 @@ class ClickFormerMini(nn.Module):
             "encoder_out": hidden,
             "enc_proj": self.heads.joiner.project_encoder(hidden, regime_probs=camel_reg),
             "ctc_logits": self.heads.ctc_logits(hidden),
+            "inter_ctc_logits": inter_ctc_logits,
             "moe_gates": moe_gates_list,
             "moe_router_logits": moe_logits_list,
             "regime_probs": regime_probs,

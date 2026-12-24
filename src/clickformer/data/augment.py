@@ -46,13 +46,15 @@ class TelephonyAugmentConfig:
 
 @dataclass(frozen=True)
 class ClickFormerAugmentConfig:
-    """Combined post-F0 training augmentation config (telephony + MUSAN/RIR + empty-noise)."""
+    """Combined post-F0 training augmentation config (telephony + mobile/WhatsApp + MUSAN/RIR)."""
 
     telephony: TelephonyAugmentConfig = TelephonyAugmentConfig()
     musan_rir_prob: float = 0.25
     rir_prob: float = 0.50
     musan_snr_db_min: float = 8.0
     musan_snr_db_max: float = 22.0
+    mobile_codec_prob: float = 0.15   # WhatsApp low-bitrate Opus / mobile mic AGC + bandpass
+    packet_loss_prob: float = 0.12    # GSM / VoLTE cellular micro-dropouts (20-80 ms)
     empty_noise_prob: float = 0.015
     target_sr: int = 16000
 
@@ -298,6 +300,87 @@ def apply_telephony_degradation(
     return np.clip(out, -1.0, 1.0).astype(np.float32)
 
 
+def apply_packet_loss_dropout(
+    waveform: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    min_bursts: int = 1,
+    max_bursts: int = 3,
+    min_burst_ms: float = 20.0,
+    max_burst_ms: float = 80.0,
+    fade_ms: float = 4.0,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Simulate GSM/VoLTE cellular packet-loss micro-dropouts (strictly length- & F0-preserving).
+
+    Applies 1-3 short `20-80 ms` signal attenuations with smooth cosine ramps (preventing
+    artificial DC clicks) so ClickFormer-Mini stays resilient on choppy South African mobile calls.
+    """
+    out = np.asarray(waveform, dtype=np.float32).copy().reshape(-1)
+    n = out.shape[0]
+    min_len = int(round(sample_rate * min_burst_ms / 1000.0))
+    if n <= min_len * 2:
+        return out
+
+    gen = rng or np.random.default_rng()
+    num_bursts = int(gen.integers(min_bursts, max_bursts + 1))
+    fade = max(2, int(round(sample_rate * fade_ms / 1000.0)))
+
+    for _ in range(num_bursts):
+        burst_ms = float(gen.uniform(min_burst_ms, max_burst_ms))
+        b_len = min(int(round(sample_rate * burst_ms / 1000.0)), n // 4)
+        if b_len <= 4:
+            continue
+        start = int(gen.integers(0, n - b_len))
+        # Attenuate to 0-8% residual comfort noise rather than hard-zeroing (matches AMR/Opus PLC)
+        floor_gain = float(gen.uniform(0.0, 0.08))
+        env = np.full(b_len, floor_gain, dtype=np.float32)
+        f_len = min(fade, b_len // 3)
+        if f_len >= 2:
+            ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+            env[:f_len] = floor_gain + (1.0 - floor_gain) * ramp
+            env[-f_len:] = floor_gain + (1.0 - floor_gain) * ramp[::-1]
+        out[start : start + b_len] *= env
+
+    return np.clip(out, -1.0, 1.0).astype(np.float32)
+
+
+def apply_whatsapp_mobile_codec(
+    waveform: np.ndarray,
+    *,
+    sample_rate: int = 16000,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Simulate low-bitrate WhatsApp Opus (`12-16 kbps`) & mobile mic AGC (length- & F0-preserving).
+
+    Combines mobile bandwidth limiting (`150-5500 Hz`), soft-clip dynamic compression (`tanh` AGC),
+    and subtle perceptual quantization noise without shifting frame timestamps or F0 contours.
+    """
+    wav = np.asarray(waveform, dtype=np.float32).reshape(-1)
+    n = wav.shape[0]
+    if n < 32:
+        return wav.copy()
+
+    gen = rng or np.random.default_rng()
+    nyq = sample_rate / 2.0
+    low_hz = float(gen.uniform(120.0, 260.0))
+    high_hz = float(gen.uniform(3800.0, 5800.0))
+    sos = butter(4, [max(low_hz / nyq, 1e-4), min(high_hz / nyq, 0.98)], btype="bandpass", output="sos")
+    out = sosfilt(sos, wav).astype(np.float32)
+
+    # Mobile microphone AGC soft saturation + slight low-bitrate spectral quantization floor
+    drive = float(gen.uniform(1.3, 2.6))
+    rms_before = float(np.sqrt(np.mean(out * out))) + 1e-8
+    out = np.tanh(out * drive).astype(np.float32)
+    rms_after = float(np.sqrt(np.mean(out * out))) + 1e-8
+    out = out * (rms_before / rms_after)
+
+    # Mild 7-bit-equivalent low-bitrate quantization grain
+    levels = float(gen.choice([64, 96, 128]))
+    out = np.round(np.clip(out, -1.0, 1.0) * levels) / levels
+    return np.clip(out, -1.0, 1.0).astype(np.float32)
+
+
 class ClickFormerAudioAugmenter:
     """Length- and pitch-preserving stochastic augmenter for Phase 2 training.
 
@@ -355,12 +438,25 @@ class ClickFormerAudioAugmenter:
             )
             out = add_snr_noise(out, snr_db=snr_db, rng=self.rng, noise=noise)
 
-        # 2. Optional 8 kHz telephony channel degradation (skip already-telephony Lwazi audio)
+        # 2. Optional 8 kHz PSTN telephony OR WhatsApp/mobile codec degradation
         if (
             not is_telephony
             and self.config.telephony.prob > 0.0
             and float(self.rng.random()) < self.config.telephony.prob
         ):
             out = apply_telephony_degradation(out, config=self.config.telephony, rng=self.rng)
+        elif (
+            not is_telephony
+            and self.config.mobile_codec_prob > 0.0
+            and float(self.rng.random()) < self.config.mobile_codec_prob
+        ):
+            out = apply_whatsapp_mobile_codec(out, sample_rate=self.config.target_sr, rng=self.rng)
+
+        # 3. Optional cellular packet-loss burst dropouts (20-80 ms, timestamp/F0-preserving!)
+        if (
+            self.config.packet_loss_prob > 0.0
+            and float(self.rng.random()) < self.config.packet_loss_prob
+        ):
+            out = apply_packet_loss_dropout(out, sample_rate=self.config.target_sr, rng=self.rng)
 
         return np.clip(out, -1.0, 1.0).astype(np.float32)

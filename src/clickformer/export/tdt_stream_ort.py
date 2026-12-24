@@ -17,7 +17,7 @@ import sentencepiece as spm
 
 from clickformer import REGIME_NAMES, TARGET_LANG_LIST
 from clickformer.export.context_bias import PrefixTrieBooster
-from clickformer.export.tdt_ort import make_cpu_session
+from clickformer.export.tdt_ort import _token_confidence_np, make_cpu_session
 from clickformer.export.to_onnx import STREAM_STATE_NAMES
 from clickformer.model.switch_core import SwitchTriggeredILMDampener
 
@@ -34,8 +34,10 @@ class ClickFormerStreamingSession:
         enable_st_ilmd: bool = True,
         st_ilmd_threshold: float = 0.45,
         st_ilmd_gamma: float = 0.70,
+        min_emit_confidence: float = 0.0,
     ) -> None:
         self.runner = runner
+        self.min_emit_confidence = float(min_emit_confidence)
         self.booster = (
             PrefixTrieBooster(runner.sp, hotwords, boost_score=boost_score) if hotwords else None
         )
@@ -159,8 +161,11 @@ class ClickFormerStreamingSession:
             if self.booster is not None:
                 tok_1d = self.booster.bias_logits_np(tok_1d)
             pred_tok = int(np.argmax(tok_1d))
+            tok_conf = _token_confidence_np(tok_1d, pred_tok)
 
-            if pred_tok == self.runner.blank_id:
+            if pred_tok == self.runner.blank_id or (
+                self.min_emit_confidence > 0.0 and tok_conf < self.min_emit_confidence
+            ):
                 dur_masked = dur_1d.copy()
                 for idx, d_val in enumerate(self.runner.durations):
                     if d_val <= 0:
@@ -180,6 +185,7 @@ class ClickFormerStreamingSession:
                         "piece": self.runner.sp.id_to_piece(pred_tok),
                         "start_ms": abs_start * 20.0,
                         "end_ms": abs_end * 20.0,
+                        "confidence": round(tok_conf, 4),
                     }
                 )
                 self.h, self.c = next_h, next_c
@@ -235,10 +241,16 @@ class ClickFormerStreamingSession:
         chunk_switches = (
             self.ilmd.switch_events[prev_switch_count:] if self.ilmd is not None else []
         )
+        mean_conf = (
+            round(float(np.mean([float(ev["confidence"]) for ev in chunk_events])), 4)
+            if chunk_events
+            else 1.0
+        )
         return {
             "delta_token_ids": chunk_token_ids,
             "full_text": self.runner.sp.decode(self.emitted_token_ids),
             "events": chunk_events,
+            "mean_confidence": mean_conf,
             "active_regime_probs": regime_dict,
             "active_lang_probs": lang_dict,
             "detected_lang": detected_lang,
@@ -285,6 +297,7 @@ class ClickFormerStreamingORT:
         enable_st_ilmd: bool = True,
         st_ilmd_threshold: float = 0.45,
         st_ilmd_gamma: float = 0.70,
+        min_emit_confidence: float = 0.0,
     ) -> ClickFormerStreamingSession:
         """Create an isolated live stream (Pipecat STTService / LiveKit STT plugin per call)."""
         return ClickFormerStreamingSession(
@@ -294,4 +307,5 @@ class ClickFormerStreamingORT:
             enable_st_ilmd=enable_st_ilmd,
             st_ilmd_threshold=st_ilmd_threshold,
             st_ilmd_gamma=st_ilmd_gamma,
+            min_emit_confidence=min_emit_confidence,
         )

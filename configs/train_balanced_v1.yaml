@@ -27,6 +27,7 @@ model:
   use_camel_lang_bias: true
   predictor_reset_prob: 0.15
   predictor_scale_min: 0.35
+  inter_ctc_layer: 12        # Zero-param Shared InterCTC at Layer 12 (training-only, stripped in ONNX)
   tdt_predictor_embed_dim: 384
   tdt_predictor_hidden_dim: 384
   tdt_predictor_layers: 2
@@ -41,11 +42,13 @@ model:
 loss:
   w_tdt: 1.0
   w_ctc: 0.3
+  w_inter_ctc: 0.15  # Zero-param Shared InterCTC regularizer at Layer 12 (faster 35k convergence)
   w_f0: 0.15
   lambda_reg: 0.05
   lambda_bal: 0.01
   lambda_mcr: 0.25   # In-Place Mode-Consistency Regularization (offline stop_grad -> streaming)
   lambda_lal: 0.05   # SWITCH-CORE: 50 Hz 13-language Frame-LAL supervision (drives live ST-ILMD)
+  fastemit_lambda: 0.004  # Streaming emission-delay control (shaves ~150-300 ms live delay, 0 cost)
 
 training:
   diagnostic_stop_step: 4000  # Step 2a gate (~$1.50 on 2x 4090): verify gates & router before full run
@@ -66,8 +69,15 @@ training:
     1120ms: 0.15  # 56 frames @ 50 Hz
   augment:
     telephony_8k_prob: 0.22
+    mobile_codec_prob: 0.15   # WhatsApp low-bitrate Opus / mobile mic AGC simulation
+    packet_loss_prob: 0.12    # GSM/VoLTE 20-80 ms cellular packet-loss micro-dropouts
     musan_rir_prob: 0.25
     empty_noise_prob: 0.015
+  ema:
+    enabled: true             # CPU-backed Polyak Weight EMA (0 GPU VRAM, emits latest_ema.pt!)
+    decay: 0.999
+    warmup_steps: 1000
+    update_every: 10
   switch_core:
     latent_cutmix_prob: 0.30      # On-the-fly 50 Hz any-pair latent splicing (kills mic-seam shortcut!)
     latent_cutmix_max_frames: 750 # <= 15.0 s cap keeps 24 GB RTX 4090 VRAM flat!

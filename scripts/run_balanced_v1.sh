@@ -129,20 +129,27 @@ case "${STAGE}" in
 
   step3)
     echo "=== [Phase 2 — Step 3] SWITCH-CORE Bayesian Diagonal-Fisher MLF CS Predictor Adapt (~3 min) ==="
+    BASE_CKPT="checkpoints/balanced_v1/latest_ema.pt"
+    if [ ! -f "${BASE_CKPT}" ]; then
+      BASE_CKPT="checkpoints/balanced_v1/latest.pt"
+    fi
     "${PY}" -m clickformer.train.trainer \
       --config configs/train_tdt_text_adapt.yaml \
-      --init-checkpoint checkpoints/balanced_v1/latest.pt \
+      --init-checkpoint "${BASE_CKPT}" \
       --text-adapt-file data/prepared/cs_text_adapt.txt \
       --dev-manifest data/prepared/dev.jsonl \
       --output-dir checkpoints/step3_switch_core \
       --save-every-steps 500
-    echo "=== Step 3 COMPLETE! Compare checkpoints/step3_switch_core/text_adapted.pt vs balanced_v1/latest.pt on dev! ==="
+    echo "=== Step 3 COMPLETE! Compare checkpoints/step3_switch_core/text_adapted.pt vs ${BASE_CKPT} on dev! ==="
     ;;
 
   phase3)
     echo "=== [Phase 3] Offline + 320 ms Streaming Eval, Aux-CTC Ablation, ONNX Export & CPU Bench ==="
     mkdir -p results artifacts/onnx
     CKPT="checkpoints/step3_switch_core/text_adapted.pt"
+    if [ ! -f "${CKPT}" ]; then
+      CKPT="checkpoints/balanced_v1/latest_ema.pt"
+    fi
     if [ ! -f "${CKPT}" ]; then
       CKPT="checkpoints/balanced_v1/latest.pt"
     fi
