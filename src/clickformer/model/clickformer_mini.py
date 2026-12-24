@@ -825,6 +825,9 @@ class ClickFormerMini(nn.Module):
         latent_cutmix_prob: float = 0.0,
         latent_cutmix_max_frames: int = 750,
         latent_cutmix_rng: random.Random | None = None,
+        return_tdt_loss: bool = False,
+        tdt_fastemit_lambda: float = 0.0,
+        tdt_chunk_t: int = 32,
         normalize_waveform: bool = True,
     ) -> dict[str, object]:
         """DDP-safe training forward executing Stage A -> optional Latent-CutMix -> Stage B -> TDT."""
@@ -899,17 +902,30 @@ class ClickFormerMini(nn.Module):
         out["num_latent_spliced"] = num_latent_spliced
 
         if eff_targets is not None:
-            camel_reg = out["regime_probs"] if self.config.use_camel_lang_bias else None
-            tok_logits, dur_logits = self.heads.tdt_logits(
-                out["encoder_out"],  # type: ignore[arg-type]
-                eff_targets,
-                regime_probs=camel_reg,  # type: ignore[arg-type]
-                switch_token_positions=switch_token_positions,
-                predictor_reset_prob=self.config.predictor_reset_prob if self.training else 0.0,
-                predictor_scale_min=self.config.predictor_scale_min if self.training else 1.0,
-            )
-            out["tdt_token_logits"] = tok_logits
-            out["tdt_duration_logits"] = dur_logits
+            if return_tdt_loss and eff_target_lengths is not None:
+                out["tdt_loss"] = self.heads.tdt_loss_chunked(
+                    out["enc_proj"],  # type: ignore[arg-type]
+                    eff_targets,
+                    eff_out_lens,
+                    eff_target_lengths,
+                    switch_token_positions=switch_token_positions,
+                    predictor_reset_prob=self.config.predictor_reset_prob if self.training else 0.0,
+                    predictor_scale_min=self.config.predictor_scale_min if self.training else 1.0,
+                    fastemit_lambda=tdt_fastemit_lambda,
+                    chunk_t=tdt_chunk_t,
+                )
+            else:
+                camel_reg = out["regime_probs"] if self.config.use_camel_lang_bias else None
+                tok_logits, dur_logits = self.heads.tdt_logits(
+                    out["encoder_out"],  # type: ignore[arg-type]
+                    eff_targets,
+                    regime_probs=camel_reg,  # type: ignore[arg-type]
+                    switch_token_positions=switch_token_positions,
+                    predictor_reset_prob=self.config.predictor_reset_prob if self.training else 0.0,
+                    predictor_scale_min=self.config.predictor_scale_min if self.training else 1.0,
+                )
+                out["tdt_token_logits"] = tok_logits
+                out["tdt_duration_logits"] = dur_logits
         return out
 
     def encode_stream_chunk(

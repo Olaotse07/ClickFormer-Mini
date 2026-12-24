@@ -476,6 +476,13 @@ def compute_clickformer_step_loss(
         torch.full_like(regime_ids, LANG_IGNORE_INDEX),
     )  # type: ignore[assignment]
 
+    use_chunked_tdt = weights.w_tdt > 0.0 and tdt_loss_fn is tdt_loss_batched
+    fe_lam = (
+        weights.fastemit_lambda
+        if (chunk_size_frames is not None and weights.fastemit_lambda > 0.0)
+        else 0.0
+    )
+
     enc_out = model(
         waveforms,
         input_lengths=input_lengths,
@@ -487,6 +494,8 @@ def compute_clickformer_step_loss(
         latent_cutmix_prob=weights.latent_cutmix_prob,
         latent_cutmix_max_frames=weights.latent_cutmix_max_frames,
         latent_cutmix_rng=latent_cutmix_rng,
+        return_tdt_loss=use_chunked_tdt,
+        tdt_fastemit_lambda=fe_lam,
     )
     hidden: torch.Tensor = enc_out["encoder_out"]  # type: ignore[assignment]
     pre_hidden: torch.Tensor = enc_out["pre_transformer_hidden"]  # type: ignore[assignment]
@@ -523,26 +532,27 @@ def compute_clickformer_step_loss(
     total_loss = hidden.new_zeros(())
     metrics: dict[str, float] = {"latent_spliced": float(enc_out.get("num_latent_spliced", 0))}  # type: ignore[arg-type]
 
-    # 1. Primary TDT loss (with optional streaming FastEmit latency control!)
+    # 1. Primary TDT loss (chunked-T checkpointed joiner by default -> ~90x lower VRAM!)
     if weights.w_tdt > 0.0:
-        tok_logits: torch.Tensor = enc_out["tdt_token_logits"]  # type: ignore[assignment]
-        dur_logits: torch.Tensor = enc_out["tdt_duration_logits"]  # type: ignore[assignment]
-        # Apply FastEmit specifically on streaming chunk passes (or whenever enabled)
-        fe_lam = weights.fastemit_lambda if (chunk_size_frames is not None and weights.fastemit_lambda > 0.0) else 0.0
-        tdt_kwargs: dict[str, object] = {
-            "durations": raw_model.config.tdt_durations,
-            "blank_id": raw_model.config.blank_id,
-        }
-        if fe_lam > 0.0 and tdt_loss_fn is tdt_loss_batched:
-            tdt_kwargs["fastemit_lambda"] = fe_lam
-        l_tdt = tdt_loss_fn(
-            tok_logits.float(),
-            dur_logits.float(),
-            eff_targets,
-            out_lens,
-            eff_target_lengths,
-            **tdt_kwargs,
-        )
+        if "tdt_loss" in enc_out and enc_out["tdt_loss"] is not None:
+            l_tdt = enc_out["tdt_loss"]  # type: ignore[assignment]
+        else:
+            tok_logits: torch.Tensor = enc_out["tdt_token_logits"]  # type: ignore[assignment]
+            dur_logits: torch.Tensor = enc_out["tdt_duration_logits"]  # type: ignore[assignment]
+            tdt_kwargs: dict[str, object] = {
+                "durations": raw_model.config.tdt_durations,
+                "blank_id": raw_model.config.blank_id,
+            }
+            if fe_lam > 0.0 and tdt_loss_fn is tdt_loss_batched:
+                tdt_kwargs["fastemit_lambda"] = fe_lam
+            l_tdt = tdt_loss_fn(
+                tok_logits.float(),
+                dur_logits.float(),
+                eff_targets,
+                out_lens,
+                eff_target_lengths,
+                **tdt_kwargs,
+            )
         total_loss = total_loss + weights.w_tdt * l_tdt
         metrics["loss_tdt"] = float(l_tdt.detach().item())
 

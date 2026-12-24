@@ -11,6 +11,7 @@
 set -euo pipefail
 
 STAGE="${1:-help}"
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 PY=".venv/bin/python"
 TORCHRUN=".venv/bin/torchrun"
 NGPUS="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ')"
