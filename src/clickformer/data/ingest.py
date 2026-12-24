@@ -41,6 +41,7 @@ import hashlib
 import io
 import json
 import logging
+import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -249,6 +250,34 @@ DATASET_REGISTRY: dict[str, DatasetRegistryEntry] = {
 }
 
 
+def _decode_bytes_with_ffmpeg(raw_bytes: bytes, *, target_sr: int = TARGET_SR) -> tuple[np.ndarray, int]:
+    """Fallback decoder via `ffmpeg` for malformed Ogg/Opus, MP3, or M4A audio payloads."""
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            str(target_sr),
+            "pipe:1",
+        ],
+        input=raw_bytes,
+        capture_output=True,
+        check=True,
+    )
+    arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    if arr.size == 0:
+        raise ValueError("ffmpeg decoded 0 audio samples")
+    return arr, target_sr
+
+
 def extract_audio_array(audio_obj: Any) -> tuple[np.ndarray, int]:
     """Decode an HF `Audio(decode=False)` or decoded audio object into 1D float32 + sample rate."""
     if isinstance(audio_obj, dict) and "array" in audio_obj and audio_obj["array"] is not None:
@@ -262,9 +291,15 @@ def extract_audio_array(audio_obj: Any) -> tuple[np.ndarray, int]:
         arr = np.asarray(arr, dtype=np.float32)
         sr = int(samples.sample_rate)
     elif isinstance(audio_obj, dict) and audio_obj.get("bytes") is not None:
-        arr, sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32", always_2d=False)
+        try:
+            arr, sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32", always_2d=False)
+        except Exception:
+            arr, sr = _decode_bytes_with_ffmpeg(bytes(audio_obj["bytes"]))
     elif isinstance(audio_obj, dict) and audio_obj.get("path"):
-        arr, sr = sf.read(str(audio_obj["path"]), dtype="float32", always_2d=False)
+        try:
+            arr, sr = sf.read(str(audio_obj["path"]), dtype="float32", always_2d=False)
+        except Exception:
+            arr, sr = _decode_bytes_with_ffmpeg(Path(str(audio_obj["path"])).read_bytes())
     else:
         raise TypeError(f"Unsupported HF audio object: {type(audio_obj)}")
 
@@ -284,7 +319,10 @@ def save_wav_16k(
         return float(sf.info(str(out_wav_path)).duration)
 
     if isinstance(audio_obj_or_bytes, (bytes, bytearray)):
-        arr, sr = sf.read(io.BytesIO(audio_obj_or_bytes), dtype="float32", always_2d=False)
+        try:
+            arr, sr = sf.read(io.BytesIO(audio_obj_or_bytes), dtype="float32", always_2d=False)
+        except Exception:
+            arr, sr = _decode_bytes_with_ffmpeg(bytes(audio_obj_or_bytes), target_sr=target_sr)
         if arr.ndim == 2:
             arr = np.mean(arr, axis=1, dtype=np.float32)
     else:
@@ -571,7 +609,10 @@ def parse_afrivoice_ndebele_rows(
         rid = str(_pick_first(row, ("id", "key", "uid"), f"{split_target}_{idx}"))
         rec_id = f"afrivoice_nde_{split_target}_{rid}".replace("/", "_")
         wav_path = audio_dir / "nde" / f"{rec_id}.wav"
-        dur = save_wav_16k(row["audio"], wav_path)
+        try:
+            dur = save_wav_16k(row["audio"], wav_path)
+        except Exception:
+            continue
 
         ok, _ = is_valid_utterance(dur, norm_text, max_duration_sec=max_duration_sec)
         if not ok:
