@@ -15,6 +15,7 @@ REGIME_NAMES: tuple[str, ...] = (
     "germanic_urban_cs",         # 3: afr, eng + urban borrowings
 )
 REGIME_IGNORE_INDEX: int = -100
+LANG_IGNORE_INDEX: int = -100
 
 # Canonical 13 target languages (ISO 639-3).
 # South African isiNdebele (`nbl`) and Zimbabwean Northern Ndebele (`nde`) are
@@ -189,3 +190,17 @@ def lang_to_regime_id(code: str | None, *, is_code_switched: bool = False) -> in
         return REGIME_IGNORE_INDEX
     iso = canonicalize_lang(code)
     return int(TARGET_LANGUAGES[iso]["regime_id"])  # type: ignore[arg-type]
+
+
+# Canonical 13-language ordering for SWITCH-CORE 50 Hz `Frame-LAL` head (`1024 -> 13`).
+TARGET_LANG_LIST: tuple[str, ...] = tuple(TARGET_LANGUAGES.keys())
+LANG_TO_ID: dict[str, int] = {code: idx for idx, code in enumerate(TARGET_LANG_LIST)}
+ID_TO_LANG: dict[int, str] = {idx: code for idx, code in enumerate(TARGET_LANG_LIST)}
+
+
+def lang_to_id(code: str | None, *, is_code_switched: bool = False) -> int:
+    """Map a language code to its canonical 13-language ID (`0..12`), or `-100` for CS/empty."""
+    if is_code_switched or code is None:
+        return LANG_IGNORE_INDEX
+    iso = canonicalize_lang(code)
+    return LANG_TO_ID[iso]

@@ -22,6 +22,7 @@ from pathlib import Path
 from clickformer import canonicalize_lang
 from clickformer.data.cs_synthesis import (
     build_any_pair_cs_manifest,
+    generate_sa_mlf_cs_text_corpus,
     mine_organic_code_switching,
 )
 from clickformer.data.f0_extract import extract_f0_for_manifest
@@ -69,6 +70,7 @@ def prepare_manifests(
     max_hours_per_lang: float | None = None,
     concat_short_langs: Sequence[str] = ("afr",),
     num_synth_cs: int = 0,
+    num_mlf_cs_text_lines: int = 0,
     extract_f0: bool = True,
     f0_backend: str = "auto",
     num_workers: int = 1,
@@ -179,6 +181,16 @@ def prepare_manifests(
     write_manifest(dev_recs, out_root / "dev.jsonl")
     write_manifest(test_recs, out_root / "test.jsonl")
 
+    # Optional SWITCH-CORE Step 3 SA MLF + Any-Pair CS text adaptation corpus (Apache-2.0 clean!)
+    cs_text_stats: dict[str, int] | None = None
+    if num_mlf_cs_text_lines > 0:
+        cs_text_stats = generate_sa_mlf_cs_text_corpus(
+            train_recs,
+            out_root / "cs_text_adapt.txt",
+            num_lines=num_mlf_cs_text_lines,
+            seed=seed,
+        )
+
     summary: dict[str, object] = {
         "input_records": len(raw_records),
         "dropped_forbidden_license": dropped_forbidden,
@@ -187,6 +199,7 @@ def prepare_manifests(
         "same_speaker_concat_added": concat_added,
         "organic_cs_flagged": len(cs_hits),
         "synthetic_cs_added": synth_added,
+        "cs_text_adapt": cs_text_stats,
         "splits": {
             "train": summarize_manifest(train_recs),
             "dev": summarize_manifest(dev_recs),
@@ -205,6 +218,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-hours-per-lang", type=float, default=None)
     parser.add_argument("--concat-short-langs", nargs="*", default=["afr"])
     parser.add_argument("--num-synth-cs", type=int, default=0)
+    parser.add_argument("--num-mlf-cs-text-lines", type=int, default=20000)
     parser.add_argument("--skip-f0", action="store_true")
     parser.add_argument("--f0-backend", choices=["auto", "parselmouth", "autocorr"], default="auto")
     parser.add_argument("--num-workers", type=int, default=4)
@@ -226,6 +240,7 @@ def main() -> None:
         max_hours_per_lang=args.max_hours_per_lang,
         concat_short_langs=args.concat_short_langs,
         num_synth_cs=args.num_synth_cs,
+        num_mlf_cs_text_lines=args.num_mlf_cs_text_lines,
         extract_f0=not args.skip_f0,
         f0_backend=args.f0_backend,
         num_workers=args.num_workers,

@@ -6,6 +6,7 @@
 #   bash scripts/run_balanced_v1.sh step1    # Frozen-backbone head warmup (1,000 steps, ~15 min)
 #   bash scripts/run_balanced_v1.sh step2a   # Diagnostic gate (4,000 steps, ~1.5 hrs -> inspect telemetry!)
 #   bash scripts/run_balanced_v1.sh step2b   # Resume to full Balanced v1.0 (35,000 steps)
+#   bash scripts/run_balanced_v1.sh step3    # SWITCH-CORE Fisher-anchored MLF CS Predictor adapt (~3 min)
 #   bash scripts/run_balanced_v1.sh phase3   # Offline + 320ms streaming eval, ONNX export, & CPU bench
 set -euo pipefail
 
@@ -69,11 +70,12 @@ case "${STAGE}" in
     echo "Building protected 2,048 Click-Atomic SA tokenizer & auditing 0% OOV..."
     "${PY}" scripts/build_vocab_and_audit.py --output-dir artifacts/tokenizer
 
-    echo "Building speaker-disjoint manifests, same-speaker afr concat, CS mining, & Praat F0 caches..."
+    echo "Building speaker-disjoint manifests, same-speaker afr concat, CS mining, MLF text, & Praat F0..."
     "${PY}" scripts/prepare_all_data.py \
       --input-manifests data/raw/*_train.jsonl data/raw/*_dev.jsonl data/raw/*_test.jsonl \
       --output-dir data/prepared \
       --num-synth-cs 3000 \
+      --num-mlf-cs-text-lines 25000 \
       --f0-backend parselmouth \
       --num-workers 16
     echo "=== Phase 1 COMPLETE! Inspect data/prepared/data_summary.json before Step 1. ==="
@@ -125,10 +127,25 @@ case "${STAGE}" in
       --num-workers 6
     ;;
 
+  step3)
+    echo "=== [Phase 2 — Step 3] SWITCH-CORE Bayesian Diagonal-Fisher MLF CS Predictor Adapt (~3 min) ==="
+    "${PY}" -m clickformer.train.trainer \
+      --config configs/train_tdt_text_adapt.yaml \
+      --init-checkpoint checkpoints/balanced_v1/latest.pt \
+      --text-adapt-file data/prepared/cs_text_adapt.txt \
+      --dev-manifest data/prepared/dev.jsonl \
+      --output-dir checkpoints/step3_switch_core \
+      --save-every-steps 500
+    echo "=== Step 3 COMPLETE! Compare checkpoints/step3_switch_core/text_adapted.pt vs balanced_v1/latest.pt on dev! ==="
+    ;;
+
   phase3)
     echo "=== [Phase 3] Offline + 320 ms Streaming Eval, Aux-CTC Ablation, ONNX Export & CPU Bench ==="
     mkdir -p results artifacts/onnx
-    CKPT="checkpoints/balanced_v1/latest.pt"
+    CKPT="checkpoints/step3_switch_core/text_adapted.pt"
+    if [ ! -f "${CKPT}" ]; then
+      CKPT="checkpoints/balanced_v1/latest.pt"
+    fi
     TOK="artifacts/tokenizer/sa2048.model"
 
     "${PY}" -m clickformer.eval.evaluate \
@@ -153,13 +170,14 @@ case "${STAGE}" in
         --output-json results/eval_fleurs_offline_tdt.json
     fi
 
-    "${PY}" - <<'PY'
+    "${PY}" - "${CKPT}" <<'PY'
+import sys
 import torch
 from pathlib import Path
 from clickformer.export.to_onnx import export_clickformer_onnx
 from clickformer.model.clickformer_mini import ClickFormerConfig, ClickFormerMini
 
-ckpt = torch.load("checkpoints/balanced_v1/latest.pt", map_location="cpu", weights_only=False)
+ckpt = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
 model = ClickFormerMini(ClickFormerConfig(**ckpt["model_config"]))
 model.load_state_dict(ckpt["model_state_dict"])
 report = export_clickformer_onnx(model, Path("artifacts/onnx"), quantize_int8=True, external_data=True)
@@ -173,7 +191,7 @@ PY
     ;;
 
   *)
-    echo "Usage: bash scripts/run_balanced_v1.sh {phase1|step1|step2a|step2b|phase3}"
+    echo "Usage: bash scripts/run_balanced_v1.sh {phase1|step1|step2a|step2b|step3|phase3}"
     exit 1
     ;;
 esac

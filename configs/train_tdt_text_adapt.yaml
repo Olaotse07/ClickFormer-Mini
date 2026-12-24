@@ -9,7 +9,10 @@ freeze_joiner: true
 train_predictor_only: true
 
 anchor:
-  l2_anchor_lambda: 0.05      # ||theta - theta_0||^2 prevents Predictor drift vs frozen Joiner
+  l2_anchor_lambda: 0.05           # Base L2 floor preventing Predictor drift vs frozen Joiner
+  use_fisher_anchor: true          # SWITCH-CORE: Bayesian Diagonal-Fisher EWC anchoring (arXiv:2606.21990)
+  fisher_beta: 2.0                 # Weight on normalized Fisher importance F_i over monolingual dev text
+  fisher_max_sequences: 512
   paired_audio_replay_ratio: 0.15  # Optional mixed paired audio-TDT batches
 
 training:

@@ -15,14 +15,15 @@ from pathlib import Path
 import numpy as np
 import sentencepiece as spm
 
-from clickformer import REGIME_NAMES
+from clickformer import REGIME_NAMES, TARGET_LANG_LIST
 from clickformer.export.context_bias import PrefixTrieBooster
 from clickformer.export.tdt_ort import make_cpu_session
 from clickformer.export.to_onnx import STREAM_STATE_NAMES
+from clickformer.model.switch_core import SwitchTriggeredILMDampener
 
 
 class ClickFormerStreamingSession:
-    """Per-caller stateful live streaming session (independent hotwords + caches per call)."""
+    """Per-caller stateful live streaming session (independent hotwords, caches, & ST-ILMD)."""
 
     def __init__(
         self,
@@ -30,15 +31,27 @@ class ClickFormerStreamingSession:
         *,
         hotwords: Sequence[str] | None = None,
         boost_score: float = 2.0,
+        enable_st_ilmd: bool = True,
+        st_ilmd_threshold: float = 0.45,
+        st_ilmd_gamma: float = 0.70,
     ) -> None:
         self.runner = runner
         self.booster = (
             PrefixTrieBooster(runner.sp, hotwords, boost_score=boost_score) if hotwords else None
         )
+        self.ilmd = (
+            SwitchTriggeredILMDampener(
+                num_langs=len(TARGET_LANG_LIST),
+                switch_threshold=st_ilmd_threshold,
+                decay_gamma=st_ilmd_gamma,
+            )
+            if (enable_st_ilmd and st_ilmd_gamma > 0.0)
+            else None
+        )
         self.reset()
 
     def reset(self) -> None:
-        """Reset all encoder caches, TDT LSTM states, duration carry-over, and Trie state."""
+        """Reset all encoder caches, TDT LSTM states, duration carry-over, ST-ILMD, and Trie state."""
         self.enc_state: dict[str, np.ndarray] = {}
         for inp in self.runner.encoder.get_inputs()[1:]:
             shape = [int(d) if isinstance(d, int) else 1 for d in inp.shape]
@@ -55,6 +68,8 @@ class ClickFormerStreamingSession:
         self.emitted_token_ids: list[int] = []
         if self.booster is not None:
             self.booster.reset()
+        if self.ilmd is not None:
+            self.ilmd.reset()
 
     def push_chunk(
         self,
@@ -75,11 +90,45 @@ class ClickFormerStreamingSession:
         enc_proj = outs[0]      # (1, T_chunk, J)
         regime_probs = outs[1]  # (1, T_chunk, 4)
 
-        for idx, name in enumerate(STREAM_STATE_NAMES):
-            self.enc_state[name] = outs[2 + idx]
+        has_lang_probs = len(outs) == 3 + len(STREAM_STATE_NAMES)
+        lang_probs = outs[2] if has_lang_probs else None  # (1, T_chunk, 13)
+        state_offset = 3 if has_lang_probs else 2
 
-        # Run stateful greedy TDT over this chunk, starting at `skip_frames_remaining`!
+        for idx, name in enumerate(STREAM_STATE_NAMES):
+            self.enc_state[name] = outs[state_offset + idx]
+
+        # Run stateful greedy TDT over this chunk with causal SWITCH-CORE ST-ILMD!
         t_chunk = int(enc_proj.shape[1])
+        lp_2d = lang_probs[0] if lang_probs is not None else None
+        scanned_until = 0
+        prev_switch_count = len(self.ilmd.switch_events) if self.ilmd is not None else 0
+
+        def _scan_ilmd_up_to(limit_exclusive: int) -> bool:
+            nonlocal scanned_until
+            if self.ilmd is None or lp_2d is None:
+                return False
+            triggered_any = False
+            end_idx = min(t_chunk, limit_exclusive)
+            while scanned_until < end_idx:
+                trig, _ = self.ilmd.step_frame(
+                    lp_2d[scanned_until], abs_frame=self.global_frame_offset + scanned_until
+                )
+                if trig:
+                    triggered_any = True
+                    retain = self.ilmd.retain_factor
+                    self.h = self.h * retain
+                    self.c = self.c * retain
+                    if self.ilmd.decay_gamma >= 0.5:
+                        self.last_token = self.runner.blank_id
+                scanned_until += 1
+            return triggered_any
+
+        t = self.skip_frames_remaining
+        if t < t_chunk:
+            _scan_ilmd_up_to(t + 1)
+        else:
+            _scan_ilmd_up_to(t_chunk)
+
         g_out, next_h, next_c = self.runner.predictor.run(
             None,
             {"token_id": np.array([[self.last_token]], dtype=np.int64), "h": self.h, "c": self.c},
@@ -88,10 +137,20 @@ class ClickFormerStreamingSession:
 
         chunk_events: list[dict[str, object]] = []
         chunk_token_ids: list[int] = []
-        t = self.skip_frames_remaining
         sym_on_frame = 0
 
         while t < t_chunk:
+            if _scan_ilmd_up_to(t + 1):
+                g_out, next_h, next_c = self.runner.predictor.run(
+                    None,
+                    {
+                        "token_id": np.array([[self.last_token]], dtype=np.int64),
+                        "h": self.h,
+                        "c": self.c,
+                    },
+                )
+                g_vec = g_out[:, 0, :]
+
             tok_logits, dur_logits = self.runner.joiner.run(
                 None, {"enc_proj_t": enc_proj[:, t, :], "pred_out_u": g_vec}
             )
@@ -127,25 +186,32 @@ class ClickFormerStreamingSession:
                 self.last_token = pred_tok
                 if self.booster is not None:
                     self.booster.advance(pred_tok)
-                g_out, next_h, next_c = self.runner.predictor.run(
-                    None,
-                    {
-                        "token_id": np.array([[self.last_token]], dtype=np.int64),
-                        "h": self.h,
-                        "c": self.c,
-                    },
-                )
-                g_vec = g_out[:, 0, :]
 
                 if pred_dur > 0:
                     t += pred_dur
                     sym_on_frame = 0
+                    if t < t_chunk:
+                        _scan_ilmd_up_to(t + 1)
                 else:
                     sym_on_frame += 1
                     if sym_on_frame >= max_symbols_per_step:
                         t += 1
                         sym_on_frame = 0
+                        if t < t_chunk:
+                            _scan_ilmd_up_to(t + 1)
 
+                if t < t_chunk:
+                    g_out, next_h, next_c = self.runner.predictor.run(
+                        None,
+                        {
+                            "token_id": np.array([[self.last_token]], dtype=np.int64),
+                            "h": self.h,
+                            "c": self.c,
+                        },
+                    )
+                    g_vec = g_out[:, 0, :]
+
+        _scan_ilmd_up_to(t_chunk)
         self.skip_frames_remaining = max(0, t - t_chunk)
         self.global_frame_offset += t_chunk
 
@@ -154,11 +220,29 @@ class ClickFormerStreamingSession:
             REGIME_NAMES[i]: round(float(mean_regime[i]), 4)
             for i in range(min(len(REGIME_NAMES), mean_regime.shape[0]))
         }
+        detected_lang: str | None = None
+        lang_dict: dict[str, float] = {}
+        if lp_2d is not None:
+            mean_lang = lp_2d.mean(axis=0)
+            lang_dict = {
+                TARGET_LANG_LIST[i]: round(float(mean_lang[i]), 4)
+                for i in range(min(len(TARGET_LANG_LIST), mean_lang.shape[0]))
+            }
+            top_idx = int(np.argmax(mean_lang))
+            if top_idx < len(TARGET_LANG_LIST):
+                detected_lang = TARGET_LANG_LIST[top_idx]
+
+        chunk_switches = (
+            self.ilmd.switch_events[prev_switch_count:] if self.ilmd is not None else []
+        )
         return {
             "delta_token_ids": chunk_token_ids,
             "full_text": self.runner.sp.decode(self.emitted_token_ids),
             "events": chunk_events,
             "active_regime_probs": regime_dict,
+            "active_lang_probs": lang_dict,
+            "detected_lang": detected_lang,
+            "switch_events": chunk_switches,
             "skip_frames_remaining": self.skip_frames_remaining,
         }
 
@@ -198,6 +282,16 @@ class ClickFormerStreamingORT:
         *,
         hotwords: Sequence[str] | None = None,
         boost_score: float = 2.0,
+        enable_st_ilmd: bool = True,
+        st_ilmd_threshold: float = 0.45,
+        st_ilmd_gamma: float = 0.70,
     ) -> ClickFormerStreamingSession:
         """Create an isolated live stream (Pipecat STTService / LiveKit STT plugin per call)."""
-        return ClickFormerStreamingSession(self, hotwords=hotwords, boost_score=boost_score)
+        return ClickFormerStreamingSession(
+            self,
+            hotwords=hotwords,
+            boost_score=boost_score,
+            enable_st_ilmd=enable_st_ilmd,
+            st_ilmd_threshold=st_ilmd_threshold,
+            st_ilmd_gamma=st_ilmd_gamma,
+        )

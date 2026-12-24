@@ -38,6 +38,7 @@ import yaml
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from clickformer import LANG_IGNORE_INDEX
 from clickformer.data.augment import (
     ClickFormerAudioAugmenter,
     ClickFormerAugmentConfig,
@@ -55,10 +56,12 @@ from clickformer.model.click_cnn import OMNIASR_RF, omniasr_output_length
 from clickformer.model.clickformer_mini import ClickFormerConfig, ClickFormerMini
 from clickformer.model.pitch_branch import compute_pitch_distillation_loss
 from clickformer.model.soft_moe import (
+    compute_frame_lal_loss,
     compute_load_balance_loss,
     compute_regime_supervision_loss,
     summarize_router_telemetry,
 )
+from clickformer.model.switch_core import estimate_predictor_diagonal_fisher
 from clickformer.model.tdt_head import (
     compute_ctc_loss_safe,
     compute_mcr_consistency_loss,
@@ -258,6 +261,7 @@ class ClickFormerDataset(Dataset[dict[str, object]]):
                 "f0_targets": torch.zeros((t_enc, 3), dtype=torch.float32),
                 "has_f0": True,
                 "regime_id": -100,
+                "lang_id": LANG_IGNORE_INDEX,
                 "lang": rec.lang,
                 "weight": 1.0,
                 "text": "",
@@ -303,6 +307,7 @@ class ClickFormerDataset(Dataset[dict[str, object]]):
             "f0_targets": torch.from_numpy(f0_arr),
             "has_f0": has_f0,
             "regime_id": rec.regime_id,
+            "lang_id": rec.lang_id,
             "lang": rec.lang,
             "weight": float(rec.weight),
             "text": rec.text,
@@ -346,6 +351,9 @@ def collate_clickformer_batch(items: Sequence[dict[str, object]]) -> dict[str, o
         "f0_targets": padded_f0,
         "has_f0_mask": has_f0,
         "regime_ids": torch.tensor([int(item["regime_id"]) for item in items], dtype=torch.long),
+        "lang_ids": torch.tensor(
+            [int(item.get("lang_id", LANG_IGNORE_INDEX)) for item in items], dtype=torch.long
+        ),
         "sample_weights": torch.tensor([float(item["weight"]) for item in items], dtype=torch.float32),
         "langs": [str(item["lang"]) for item in items],
         "texts": [str(item["text"]) for item in items],
@@ -354,7 +362,7 @@ def collate_clickformer_batch(items: Sequence[dict[str, object]]) -> dict[str, o
 
 @dataclass
 class LossWeights:
-    """Six-term joint loss weights matching `configs/train_clickformer_mini.yaml`."""
+    """Joint loss weights matching `configs/train_*.yaml` (including SWITCH-CORE Frame-LAL & CutMix)."""
 
     w_tdt: float = 1.0
     w_ctc: float = 0.3
@@ -362,7 +370,10 @@ class LossWeights:
     lambda_reg: float = 0.05
     lambda_bal: float = 0.01
     lambda_mcr: float = 0.25
+    lambda_lal: float = 0.05
     mcr_temperature: float = 1.5
+    latent_cutmix_prob: float = 0.0
+    latent_cutmix_max_frames: int = 750
 
 
 def compute_clickformer_step_loss(
@@ -372,8 +383,9 @@ def compute_clickformer_step_loss(
     weights: LossWeights,
     chunk_size_frames: int | None = None,
     tdt_loss_fn: Callable[..., torch.Tensor] = tdt_loss_batched,
+    latent_cutmix_rng: random.Random | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute the full 6-term ClickFormer-Mini training loss (including In-Place `MCR-TDT`)."""
+    """Compute the full ClickFormer-Mini + SWITCH-CORE training loss (including MCR-TDT & Frame-LAL)."""
     raw_model = model.module if isinstance(model, DDP) else model
     waveforms: torch.Tensor = batch["waveforms"]  # type: ignore[assignment]
     input_lengths: torch.Tensor = batch["input_lengths"]  # type: ignore[assignment]
@@ -382,20 +394,48 @@ def compute_clickformer_step_loss(
     f0_targets: torch.Tensor = batch["f0_targets"]  # type: ignore[assignment]
     has_f0_mask: torch.Tensor = batch["has_f0_mask"]  # type: ignore[assignment]
     regime_ids: torch.Tensor = batch["regime_ids"]  # type: ignore[assignment]
+    lang_ids: torch.Tensor = batch.get(
+        "lang_ids",
+        torch.full_like(regime_ids, LANG_IGNORE_INDEX),
+    )  # type: ignore[assignment]
 
     enc_out = model(
         waveforms,
         input_lengths=input_lengths,
         chunk_size_frames=chunk_size_frames,
         targets=targets if weights.w_tdt > 0.0 else None,
+        target_lengths=target_lengths,
+        regime_ids=regime_ids,
+        lang_ids=lang_ids,
+        latent_cutmix_prob=weights.latent_cutmix_prob,
+        latent_cutmix_max_frames=weights.latent_cutmix_max_frames,
+        latent_cutmix_rng=latent_cutmix_rng,
     )
     hidden: torch.Tensor = enc_out["encoder_out"]  # type: ignore[assignment]
+    pre_hidden: torch.Tensor = enc_out["pre_transformer_hidden"]  # type: ignore[assignment]
     ctc_logits: torch.Tensor = enc_out["ctc_logits"]  # type: ignore[assignment]
     pitch_preds: torch.Tensor = enc_out["pitch_preds"]  # type: ignore[assignment]
     moe_gates: list[torch.Tensor] = enc_out["moe_gates"]  # type: ignore[assignment]
     moe_logits: list[torch.Tensor] = enc_out["moe_router_logits"]  # type: ignore[assignment]
+    lang_logits: torch.Tensor | None = enc_out.get("lang_logits")  # type: ignore[assignment]
     out_mask: torch.Tensor | None = enc_out["output_mask"]  # type: ignore[assignment]
     out_lens: torch.Tensor | None = enc_out["output_lengths"]  # type: ignore[assignment]
+    pitch_out_mask: torch.Tensor | None = enc_out.get("pitch_output_mask", out_mask)  # type: ignore[assignment]
+
+    eff_targets: torch.Tensor = (
+        enc_out["effective_targets"] if enc_out.get("effective_targets") is not None else targets
+    )  # type: ignore[assignment]
+    eff_target_lengths: torch.Tensor = (
+        enc_out["effective_target_lengths"]
+        if enc_out.get("effective_target_lengths") is not None
+        else target_lengths
+    )  # type: ignore[assignment]
+    eff_regime_ids: torch.Tensor = (
+        enc_out["frame_regime_ids"] if enc_out.get("frame_regime_ids") is not None else regime_ids
+    )  # type: ignore[assignment]
+    eff_lang_ids: torch.Tensor = (
+        enc_out["frame_lang_ids"] if enc_out.get("frame_lang_ids") is not None else lang_ids
+    )  # type: ignore[assignment]
 
     if out_lens is None:
         out_lens = torch.full((hidden.shape[0],), hidden.shape[1], dtype=torch.long, device=hidden.device)
@@ -403,7 +443,7 @@ def compute_clickformer_step_loss(
         out_mask = torch.ones(hidden.shape[:2], dtype=torch.bool, device=hidden.device)
 
     total_loss = hidden.new_zeros(())
-    metrics: dict[str, float] = {}
+    metrics: dict[str, float] = {"latent_spliced": float(enc_out.get("num_latent_spliced", 0))}  # type: ignore[arg-type]
 
     # 1. Primary TDT loss
     if weights.w_tdt > 0.0:
@@ -412,9 +452,9 @@ def compute_clickformer_step_loss(
         l_tdt = tdt_loss_fn(
             tok_logits.float(),
             dur_logits.float(),
-            targets,
+            eff_targets,
             out_lens,
-            target_lengths,
+            eff_target_lengths,
             durations=raw_model.config.tdt_durations,
             blank_id=raw_model.config.blank_id,
         )
@@ -425,18 +465,23 @@ def compute_clickformer_step_loss(
     if weights.w_ctc > 0.0:
         l_ctc = compute_ctc_loss_safe(
             ctc_logits.float(),
-            targets,
+            eff_targets,
             out_lens,
-            target_lengths,
+            eff_target_lengths,
             blank_id=raw_model.config.blank_id,
         )
         total_loss = total_loss + weights.w_ctc * l_ctc
         metrics["loss_ctc"] = float(l_ctc.detach().item())
 
-    # 3. Clean-audio 50 Hz F0 / voicing distillation loss (Module 2)
+    # 3. Clean-audio 50 Hz F0 / voicing distillation loss (Module 2, pre-CutMix Stage A frames)
     if weights.w_f0 > 0.0 and has_f0_mask.any():
         t_align = min(pitch_preds.shape[1], f0_targets.shape[1])
-        f0_frame_mask = out_mask[:, :t_align] & has_f0_mask.unsqueeze(1)
+        p_mask = (
+            pitch_out_mask[:, :t_align]
+            if pitch_out_mask is not None
+            else torch.ones((pitch_preds.shape[0], t_align), dtype=torch.bool, device=pitch_preds.device)
+        )
+        f0_frame_mask = p_mask & has_f0_mask.unsqueeze(1)
         l_f0 = compute_pitch_distillation_loss(
             pitch_preds[:, :t_align].float(),
             f0_targets[:, :t_align, 0],
@@ -447,11 +492,11 @@ def compute_clickformer_step_loss(
         total_loss = total_loss + weights.w_f0 * l_f0
         metrics["loss_f0"] = float(l_f0.detach().item())
 
-    # 4 & 5. Module 3 Soft-MoE masked monolingual regime CE + load balance
+    # 4 & 5. Module 3 Soft-MoE exact frame-level regime CE (monolingual + Latent-CutMix!) & load balance
     if moe_logits and weights.lambda_reg > 0.0:
         l_reg = torch.stack(
             [
-                compute_regime_supervision_loss(r_log.float(), regime_ids, frame_mask=out_mask)
+                compute_regime_supervision_loss(r_log.float(), eff_regime_ids, frame_mask=out_mask)
                 for r_log in moe_logits
             ]
         ).mean()
@@ -465,16 +510,23 @@ def compute_clickformer_step_loss(
         total_loss = total_loss + weights.lambda_bal * l_bal
         metrics["loss_bal"] = float(l_bal.detach().item())
 
-    # 6. In-Place Mode-Consistency Regularization (`MCR-TDT`, NVIDIA Apr 2026):
-    # On streaming chunk passes, run a zero-grad full-context offline pass through the SAME model
-    # (zero extra teacher VRAM!) and pull streaming frame posteriors toward offline posteriors.
+    # 6. SWITCH-CORE 50 Hz 13-Language Frame-LAL supervision (drives live any-pair ST-ILMD!)
+    if lang_logits is not None and weights.lambda_lal > 0.0:
+        l_lal = compute_frame_lal_loss(lang_logits.float(), eff_lang_ids, frame_mask=out_mask)
+        total_loss = total_loss + weights.lambda_lal * l_lal
+        metrics["loss_lal"] = float(l_lal.detach().item())
+
+    # 7. In-Place Mode-Consistency Regularization (`MCR-TDT`, NVIDIA Apr 2026):
+    # Run detached full-context Stage B teacher on the exact same `pre_hidden` (works cleanly
+    # with Latent-CutMix too, without recomputing Stage A CNNs!).
     if weights.lambda_mcr > 0.0 and chunk_size_frames is not None:
         was_training = raw_model.training
         raw_model.eval()
         with torch.no_grad():
-            offline_out = raw_model.encode(
-                waveforms,
-                input_lengths=input_lengths,
+            offline_out = raw_model.encode_from_features(
+                pre_hidden.detach(),
+                output_lengths=out_lens,
+                output_mask=out_mask,
                 chunk_size_frames=None,
             )
             offline_ctc_logits: torch.Tensor = offline_out["ctc_logits"]  # type: ignore[assignment]
@@ -503,12 +555,15 @@ def compute_anchored_predictor_text_loss(
     anchor_params: dict[str, torch.Tensor],
     *,
     l2_anchor_lambda: float = 0.05,
+    fisher_weights: dict[str, torch.Tensor] | None = None,
+    fisher_beta: float = 2.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Step 3: Adapt TDT Predictor on SA CS text through frozen Joiner's exact coordinate frame.
 
-    Computes next-token LM cross-entropy using `joiner.out_proj(tanh(joiner.pred_proj(g_u)))`
-    (zero acoustic encoder vector -> aligns Predictor internal LM directly with the frozen Joiner!)
-    plus `l2_anchor_lambda * sum(||theta - theta_0||^2)` to prevent drift on monolingual speech.
+    Supports both isotropic L2 anchoring AND SWITCH-CORE Bayesian Diagonal-Fisher anchoring
+    (`sum_i (1 + fisher_beta * F_i) * (theta_i - theta_{0,i})^2`, grounded in `arXiv:2606.21990`)
+    so monolingual grammar weights stay locked while unused capacity absorbs all 156 language pairs
+    and Bantu-English intra-word hybrids!
     """
     bsz, max_u = token_id_batch.shape
     device = token_id_batch.device
@@ -537,7 +592,11 @@ def compute_anchored_predictor_text_loss(
     for name, param in model.heads.predictor.named_parameters():
         if param.requires_grad and name in anchor_params:
             diff = param - anchor_params[name].to(device=param.device, dtype=param.dtype)
-            anchor_loss = anchor_loss + (diff * diff).sum()
+            if fisher_weights is not None and name in fisher_weights:
+                f_w = fisher_weights[name].to(device=param.device, dtype=param.dtype)
+                anchor_loss = anchor_loss + ((1.0 + fisher_beta * f_w) * diff * diff).sum()
+            else:
+                anchor_loss = anchor_loss + (diff * diff).sum()
 
     total = lm_loss + l2_anchor_lambda * anchor_loss
     return total, {
@@ -614,6 +673,7 @@ class ClickFormerTrainer:
         )
 
         loss_cfg: dict[str, object] = config.get("loss", {})  # type: ignore[assignment]
+        switch_cfg: dict[str, object] = train_cfg.get("switch_core", {})  # type: ignore[assignment]
         self.loss_weights = LossWeights(
             w_tdt=float(loss_cfg.get("w_tdt", 1.0)),
             w_ctc=float(loss_cfg.get("w_ctc", 0.3)),
@@ -621,6 +681,9 @@ class ClickFormerTrainer:
             lambda_reg=float(loss_cfg.get("lambda_reg", 0.0)),
             lambda_bal=float(loss_cfg.get("lambda_bal", 0.0)),
             lambda_mcr=float(loss_cfg.get("lambda_mcr", 0.0)),
+            lambda_lal=float(loss_cfg.get("lambda_lal", 0.0)),
+            latent_cutmix_prob=float(switch_cfg.get("latent_cutmix_prob", 0.0)),
+            latent_cutmix_max_frames=int(switch_cfg.get("latent_cutmix_max_frames", 750)),
         )
         self.global_step = 0
 
@@ -634,7 +697,7 @@ class ClickFormerTrainer:
 
         if bool(self.config.get("freeze_backbone", False)):
             for name, p in self.raw_model.named_parameters():
-                if not name.startswith(("click_cnn.", "pitch_cnn.", "heads.")) and ".soft_moe." not in name:
+                if not name.startswith(("click_cnn.", "pitch_cnn.", "lang_head.", "heads.")) and ".soft_moe." not in name:
                     p.requires_grad_(False)
 
         if bool(self.config.get("freeze_cnn_frontend", False)):
@@ -645,6 +708,8 @@ class ClickFormerTrainer:
             for p in self.raw_model.click_cnn.parameters():
                 p.requires_grad_(False)
             for p in self.raw_model.pitch_cnn.parameters():
+                p.requires_grad_(False)
+            for p in self.raw_model.lang_head.parameters():
                 p.requires_grad_(False)
             for layer in self.raw_model.layers:
                 if layer.soft_moe is not None:
@@ -763,6 +828,7 @@ class ClickFormerTrainer:
                         weights=self.loss_weights,
                         chunk_size_frames=chunk_frames,
                         tdt_loss_fn=self.tdt_loss_fn,
+                        latent_cutmix_rng=rng,
                     )
 
                 loss.backward()
@@ -781,7 +847,8 @@ class ClickFormerTrainer:
                     print(
                         f"step {self.global_step}/{stop_step} | "
                         f"loss={metrics['loss_total']:.3f} tdt={metrics.get('loss_tdt', 0.0):.3f} "
-                        f"ctc={metrics.get('loss_ctc', 0.0):.3f} mcr={metrics.get('loss_mcr', 0.0):.4f} "
+                        f"ctc={metrics.get('loss_ctc', 0.0):.3f} lal={metrics.get('loss_lal', 0.0):.3f} "
+                        f"mcr={metrics.get('loss_mcr', 0.0):.4f} "
                         f"alpha={metrics['click_alpha']:.4f} pitch={metrics['pitch_gate']:.4f}",
                         flush=True,
                     )
@@ -795,23 +862,41 @@ class ClickFormerTrainer:
         self,
         token_sequences: Sequence[Sequence[int]],
         *,
+        monolingual_anchor_sequences: Sequence[Sequence[int]] | None = None,
         batch_size: int = 32,
         max_steps_override: int | None = None,
         seed: int = 42,
     ) -> list[dict[str, float]]:
-        """Run Step 3: L2-anchored text-only Predictor adaptation over SA code-switched text."""
+        """Run Step 3: Bayesian Diagonal-Fisher / L2-anchored text-only Predictor CS adaptation."""
         self.raw_model.eval()
         self.raw_model.heads.predictor.train()
 
         anchor_cfg: dict[str, object] = self.config.get("anchor", {})  # type: ignore[assignment]
         l2_lambda = float(anchor_cfg.get("l2_anchor_lambda", 0.05))
+        use_fisher = bool(anchor_cfg.get("use_fisher_anchor", True))
+        fisher_beta = float(anchor_cfg.get("fisher_beta", 2.0))
+        fisher_max_seqs = int(anchor_cfg.get("fisher_max_sequences", 512))
         stop_step = max_steps_override or self.max_steps
 
-        # Snapshot initial Predictor weights `theta_0` for L2 anchor regularization
+        # Snapshot initial Predictor weights `theta_0` for Bayesian Fisher / L2 anchor regularization
         anchor_params = {
             name: param.detach().clone()
             for name, param in self.raw_model.heads.predictor.named_parameters()
         }
+
+        fisher_weights: dict[str, torch.Tensor] | None = None
+        if use_fisher and monolingual_anchor_sequences:
+            fisher_weights = estimate_predictor_diagonal_fisher(
+                self.raw_model,
+                monolingual_anchor_sequences,
+                blank_id=self.raw_model.config.blank_id,
+                vocab_size=self.raw_model.config.vocab_size,
+                max_sequences=fisher_max_seqs,
+                batch_size=min(batch_size, 32),
+                device=self.device,
+            )
+            self.raw_model.eval()
+            self.raw_model.heads.predictor.train()
 
         non_empty = [list(seq) for seq in token_sequences if len(seq) > 0]
         if not non_empty:
@@ -836,6 +921,8 @@ class ClickFormerTrainer:
                 lens,
                 anchor_params,
                 l2_anchor_lambda=l2_lambda,
+                fisher_weights=fisher_weights,
+                fisher_beta=fisher_beta,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
@@ -845,6 +932,7 @@ class ClickFormerTrainer:
             self.optimizer.step()
             self.global_step += 1
             metrics["step"] = float(self.global_step)
+            metrics["used_fisher"] = 1.0 if fisher_weights is not None else 0.0
             history.append(metrics)
 
         self.save_checkpoint("text_adapted.pt", extra={"last_metrics": history[-1] if history else {}})
@@ -918,6 +1006,10 @@ def build_model_from_yaml(cfg: dict[str, object]) -> ClickFormerMini:
         soft_moe_num_experts=int(mcfg.get("soft_moe_num_experts", 4)),
         soft_moe_rank=int(mcfg.get("soft_moe_rank", 32)),
         soft_moe_tau=float(mcfg.get("soft_moe_tau", 1.0)),
+        num_languages=int(mcfg.get("num_languages", 13)),
+        use_camel_lang_bias=bool(mcfg.get("use_camel_lang_bias", True)),
+        predictor_reset_prob=float(mcfg.get("predictor_reset_prob", 0.15)),
+        predictor_scale_min=float(mcfg.get("predictor_scale_min", 0.35)),
         vocab_size=int(cfg.get("vocab_size", 2048)),
         tdt_predictor_embed_dim=int(mcfg.get("tdt_predictor_embed_dim", 384)),
         tdt_predictor_hidden_dim=int(mcfg.get("tdt_predictor_hidden_dim", 384)),
@@ -1053,21 +1145,33 @@ def main() -> None:
         if trainer.rank == 0:
             print(f"Resumed cleanly from {resume_path} at global_step={step_restored}", flush=True)
 
-    # Step 3: Anchored text-only Predictor CS adaptation
+    # Step 3: Bayesian Diagonal-Fisher anchored text-only Predictor CS adaptation
     if bool(cfg.get("train_predictor_only", False)):
         if args.text_adapt_file is None or not args.text_adapt_file.exists():
             raise ValueError("--text-adapt-file is required for train_predictor_only configs.")
         sp = load_sa_tokenizer(tok_path)
         lines = [ln.strip() for ln in args.text_adapt_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
         seqs = [sp.encode_as_ids(ln) for ln in lines]
+        mono_anchor_seqs: list[list[int]] | None = None
+        anchor_manifest = args.dev_manifest or args.train_manifest
+        if anchor_manifest is not None and anchor_manifest.exists():
+            anchor_recs = [
+                r for r in read_manifest(anchor_manifest) if not r.is_code_switched and r.text.strip()
+            ]
+            mono_anchor_seqs = [sp.encode_as_ids(r.text.strip()) for r in anchor_recs]
         train_cfg: dict[str, object] = cfg.get("training", {})  # type: ignore[assignment]
         history = trainer.train_predictor_text_adapt(
             seqs,
+            monolingual_anchor_sequences=mono_anchor_seqs,
             batch_size=int(train_cfg.get("batch_size", 128)),
             max_steps_override=args.max_steps,
         )
         if trainer.rank == 0:
-            print(f"Step 3 text adapt complete ({len(history)} steps).", flush=True)
+            print(
+                f"Step 3 text adapt complete ({len(history)} steps, "
+                f"fisher_anchored={bool(mono_anchor_seqs)}).",
+                flush=True,
+            )
         return
 
     if args.train_manifest is None:

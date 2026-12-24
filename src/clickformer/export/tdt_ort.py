@@ -17,7 +17,9 @@ import numpy as np
 import onnxruntime as ort
 import sentencepiece as spm
 
+from clickformer import TARGET_LANG_LIST
 from clickformer.export.context_bias import PrefixTrieBooster
+from clickformer.model.switch_core import SwitchTriggeredILMDampener
 
 
 def make_cpu_session(
@@ -104,17 +106,51 @@ class ClickFormerOfflineORT:
         self,
         enc_proj: np.ndarray,
         *,
+        lang_probs: np.ndarray | None = None,
+        enable_st_ilmd: bool = True,
+        st_ilmd_threshold: float = 0.45,
+        st_ilmd_gamma: float = 0.70,
         max_symbols_per_step: int = 8,
         hotwords: Sequence[str] | None = None,
         boost_score: float = 2.0,
-    ) -> list[dict[str, object]]:
-        """Greedy TDT decode over `(1, T, J)` projected encoder frames."""
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Greedy TDT decode over `(1, T, J)` projected encoder frames with SWITCH-CORE `ST-ILMD`."""
         t_len = int(enc_proj.shape[1])
         h = np.zeros((self.num_layers, 1, self.hidden_dim), dtype=np.float32)
         c = np.zeros((self.num_layers, 1, self.hidden_dim), dtype=np.float32)
         last_tok = self.blank_id
         booster = PrefixTrieBooster(self.sp, hotwords, boost_score=boost_score) if hotwords else None
+        ilmd = (
+            SwitchTriggeredILMDampener(
+                num_langs=int(lang_probs.shape[-1]),
+                switch_threshold=st_ilmd_threshold,
+                decay_gamma=st_ilmd_gamma,
+            )
+            if (enable_st_ilmd and lang_probs is not None and st_ilmd_gamma > 0.0)
+            else None
+        )
+        lp_2d = lang_probs[0] if (lang_probs is not None and lang_probs.ndim == 3) else lang_probs
+        scanned_until = 0
 
+        def _scan_ilmd_up_to(limit_exclusive: int) -> bool:
+            nonlocal scanned_until, h, c, last_tok
+            if ilmd is None or lp_2d is None:
+                return False
+            triggered_any = False
+            end_idx = min(t_len, limit_exclusive)
+            while scanned_until < end_idx:
+                trig, _ = ilmd.step_frame(lp_2d[scanned_until], abs_frame=scanned_until)
+                if trig:
+                    triggered_any = True
+                    retain = ilmd.retain_factor
+                    h = h * retain
+                    c = c * retain
+                    if ilmd.decay_gamma >= 0.5:
+                        last_tok = self.blank_id
+                scanned_until += 1
+            return triggered_any
+
+        _scan_ilmd_up_to(1)
         g_out, next_h, next_c = self.predictor.run(
             None, {"token_id": np.array([[last_tok]], dtype=np.int64), "h": h, "c": c}
         )
@@ -124,6 +160,12 @@ class ClickFormerOfflineORT:
         t = 0
         sym_on_frame = 0
         while t < t_len:
+            if _scan_ilmd_up_to(t + 1):
+                g_out, next_h, next_c = self.predictor.run(
+                    None, {"token_id": np.array([[last_tok]], dtype=np.int64), "h": h, "c": c}
+                )
+                g_vec = g_out[:, 0, :]
+
             tok_logits, dur_logits = self.joiner.run(
                 None, {"enc_proj_t": enc_proj[:, t, :], "pred_out_u": g_vec}
             )
@@ -154,19 +196,26 @@ class ClickFormerOfflineORT:
                 last_tok = pred_tok
                 if booster is not None:
                     booster.advance(pred_tok)
-                g_out, next_h, next_c = self.predictor.run(
-                    None, {"token_id": np.array([[last_tok]], dtype=np.int64), "h": h, "c": c}
-                )
-                g_vec = g_out[:, 0, :]
                 if pred_dur > 0:
                     t += pred_dur
                     sym_on_frame = 0
+                    if t < t_len:
+                        _scan_ilmd_up_to(t + 1)
                 else:
                     sym_on_frame += 1
                     if sym_on_frame >= max_symbols_per_step:
                         t += 1
                         sym_on_frame = 0
-        return events
+                        if t < t_len:
+                            _scan_ilmd_up_to(t + 1)
+                if t < t_len:
+                    g_out, next_h, next_c = self.predictor.run(
+                        None, {"token_id": np.array([[last_tok]], dtype=np.int64), "h": h, "c": c}
+                    )
+                    g_vec = g_out[:, 0, :]
+
+        _scan_ilmd_up_to(t_len)
+        return events, ([] if ilmd is None else ilmd.switch_events)
 
     def transcribe(
         self,
@@ -174,6 +223,9 @@ class ClickFormerOfflineORT:
         *,
         hotwords: Sequence[str] | None = None,
         boost_score: float = 2.0,
+        enable_st_ilmd: bool = True,
+        st_ilmd_threshold: float = 0.45,
+        st_ilmd_gamma: float = 0.70,
         max_segment_sec: float = 14.0,
     ) -> dict[str, object]:
         """Transcribe arbitrary-length 16 kHz mono float32 audio (auto-chunked for long calls)."""
@@ -181,25 +233,51 @@ class ClickFormerOfflineORT:
         segments = split_long_audio_vad(wav, max_segment_sec=max_segment_sec)
         all_texts: list[str] = []
         all_events: list[dict[str, object]] = []
+        all_switches: list[dict[str, object]] = []
+        lang_prob_accum: list[np.ndarray] = []
         offset_ms = 0.0
 
         for seg in segments:
             if seg.shape[0] < 400:
                 offset_ms += seg.shape[0] / 16.0
                 continue
-            enc_proj, regime_probs = self.encoder.run(None, {"waveform": seg[None, None, :]})
-            events = self.decode_enc_proj(enc_proj, hotwords=hotwords, boost_score=boost_score)
+            enc_outs = self.encoder.run(None, {"waveform": seg[None, None, :]})
+            enc_proj = enc_outs[0]
+            lang_probs = enc_outs[2] if len(enc_outs) >= 3 else None
+            if lang_probs is not None:
+                lang_prob_accum.append(lang_probs[0])
+            events, switches = self.decode_enc_proj(
+                enc_proj,
+                lang_probs=lang_probs,
+                enable_st_ilmd=enable_st_ilmd,
+                st_ilmd_threshold=st_ilmd_threshold,
+                st_ilmd_gamma=st_ilmd_gamma,
+                hotwords=hotwords,
+                boost_score=boost_score,
+            )
             for ev in events:
                 ev["start_ms"] = float(ev["start_ms"]) + offset_ms
                 ev["end_ms"] = float(ev["end_ms"]) + offset_ms
+            for sw in switches:
+                sw["time_ms"] = round(float(sw["time_ms"]) + offset_ms, 1)
             all_events.extend(events)
+            all_switches.extend(switches)
             text = self.sp.decode([int(ev["token_id"]) for ev in events])
             if text:
                 all_texts.append(text)
             offset_ms += seg.shape[0] / 16.0
 
+        detected_lang: str | None = None
+        if lang_prob_accum:
+            mean_lp = np.concatenate(lang_prob_accum, axis=0).mean(axis=0)
+            top_idx = int(np.argmax(mean_lp))
+            if top_idx < len(TARGET_LANG_LIST):
+                detected_lang = TARGET_LANG_LIST[top_idx]
+
         return {
             "text": " ".join(all_texts).strip(),
             "events": all_events,
+            "switch_events": all_switches,
+            "detected_lang": detected_lang,
             "num_segments": len(segments),
         }

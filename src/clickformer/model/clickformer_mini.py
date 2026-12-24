@@ -21,6 +21,7 @@ Linux CUDA torch 2.6+ without `transformers` version friction!):
 
 from __future__ import annotations
 
+import random
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -38,6 +39,7 @@ from clickformer.model.click_cnn import (
 )
 from clickformer.model.pitch_branch import CausalPitchVoicingCNN, PitchCNNCache
 from clickformer.model.soft_moe import FusedLowRankSoftMoE
+from clickformer.model.switch_core import apply_latent_cutmix
 from clickformer.model.tdt_head import DEFAULT_TDT_DURATIONS, HybridCTCTDTHead
 from clickformer.tokenizer.build_sa_vocab import BLANK_ID
 
@@ -82,6 +84,11 @@ class ClickFormerConfig:
     soft_moe_num_experts: int = 4
     soft_moe_rank: int = 32
     soft_moe_tau: float = 1.0
+    # SWITCH-CORE: 13-lang 50 Hz Frame-LAL + CAMEL Joiner bias + CS-Predictor Reset/Attenuation
+    num_languages: int = 13
+    use_camel_lang_bias: bool = True
+    predictor_reset_prob: float = 0.15
+    predictor_scale_min: float = 0.35
     # Module 4: 2,048 SA Vocab + Hybrid CTC-TDT
     vocab_size: int = 2048
     tdt_predictor_embed_dim: int = 384
@@ -121,6 +128,10 @@ class ClickFormerConfig:
             soft_moe_layers=(2, 3),
             soft_moe_num_experts=4,
             soft_moe_rank=8,
+            num_languages=13,
+            use_camel_lang_bias=True,
+            predictor_reset_prob=0.0,
+            predictor_scale_min=1.0,
             vocab_size=vocab_size,
             tdt_predictor_embed_dim=32,
             tdt_predictor_hidden_dim=32,
@@ -551,6 +562,9 @@ class ClickFormerMini(nn.Module):
         self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.final_dropout = nn.Dropout(config.hidden_dropout)
 
+        # SWITCH-CORE: Lightweight 13-language 50 Hz Frame-LAL head (1024 -> 13 = 0.013M params)
+        self.lang_head = nn.Linear(config.hidden_size, config.num_languages)
+
         # Module 4: Auxiliary 2,048 CTC head + Lightweight Morpheme TDT Predictor & Factored Joiner
         self.heads = HybridCTCTDTHead(
             encoder_dim=config.hidden_size,
@@ -561,6 +575,7 @@ class ClickFormerMini(nn.Module):
             joiner_dim=config.tdt_joiner_dim,
             durations=config.tdt_durations,
             blank_id=config.blank_id,
+            num_regimes=config.soft_moe_num_experts,
         )
 
     def _apply_spec_augment(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -631,15 +646,14 @@ class ClickFormerMini(nn.Module):
             is_first_chunk=torch.tensor(True, device=dev, dtype=torch.bool),
         )
 
-    def encode(
+    def extract_acoustic_features(
         self,
         waveform: torch.Tensor,
         *,
         input_lengths: torch.Tensor | None = None,
-        chunk_size_frames: int | None = None,
         normalize_waveform: bool = True,
-    ) -> dict[str, object]:
-        """Full-utterance offline or chunk-causal training/eval encoder forward pass."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Stage A: Causal EMA norm + OmniASR 7-layer CNN + Modules 1 & 2 (pre-Transformer 50 Hz)."""
         if waveform.dim() == 2:
             waveform = waveform.unsqueeze(1)
 
@@ -662,6 +676,24 @@ class ClickFormerMini(nn.Module):
             output_mask = (
                 torch.arange(seq_len, device=hidden.device).unsqueeze(0) < output_lengths.unsqueeze(1)
             )
+            hidden = hidden.masked_fill(~output_mask.unsqueeze(-1), 0.0)
+        return hidden, pitch_preds, output_lengths, output_mask
+
+    def encode_from_features(
+        self,
+        hidden: torch.Tensor,
+        *,
+        output_lengths: torch.Tensor | None = None,
+        output_mask: torch.Tensor | None = None,
+        chunk_size_frames: int | None = None,
+    ) -> dict[str, object]:
+        """Stage B: SpecAugment + Causal PosConv + 24 Transformer/Soft-MoE layers + Frame-LAL + Heads."""
+        seq_len = hidden.shape[1]
+        if output_mask is None and output_lengths is not None:
+            output_mask = (
+                torch.arange(seq_len, device=hidden.device).unsqueeze(0) < output_lengths.unsqueeze(1)
+            )
+        if output_mask is not None:
             hidden = hidden.masked_fill(~output_mask.unsqueeze(-1), 0.0)
 
         hidden = self._apply_spec_augment(hidden)
@@ -717,18 +749,46 @@ class ClickFormerMini(nn.Module):
                 dtype=hidden.dtype,
             )
         )
+        lang_logits = self.lang_head(hidden)
+        lang_probs = F.softmax(lang_logits, dim=-1)
+        camel_reg = regime_probs if self.config.use_camel_lang_bias else None
 
         return {
             "encoder_out": hidden,
-            "enc_proj": self.heads.joiner.project_encoder(hidden),
+            "enc_proj": self.heads.joiner.project_encoder(hidden, regime_probs=camel_reg),
             "ctc_logits": self.heads.ctc_logits(hidden),
-            "pitch_preds": pitch_preds,
             "moe_gates": moe_gates_list,
             "moe_router_logits": moe_logits_list,
             "regime_probs": regime_probs,
+            "lang_logits": lang_logits,
+            "lang_probs": lang_probs,
             "output_mask": output_mask,
             "output_lengths": output_lengths,
         }
+
+    def encode(
+        self,
+        waveform: torch.Tensor,
+        *,
+        input_lengths: torch.Tensor | None = None,
+        chunk_size_frames: int | None = None,
+        normalize_waveform: bool = True,
+    ) -> dict[str, object]:
+        """Full-utterance offline or chunk-causal training/eval encoder forward pass."""
+        pre_hidden, pitch_preds, output_lengths, output_mask = self.extract_acoustic_features(
+            waveform,
+            input_lengths=input_lengths,
+            normalize_waveform=normalize_waveform,
+        )
+        out = self.encode_from_features(
+            pre_hidden,
+            output_lengths=output_lengths,
+            output_mask=output_mask,
+            chunk_size_frames=chunk_size_frames,
+        )
+        out["pre_transformer_hidden"] = pre_hidden
+        out["pitch_preds"] = pitch_preds
+        return out
 
     def forward(
         self,
@@ -737,18 +797,94 @@ class ClickFormerMini(nn.Module):
         input_lengths: torch.Tensor | None = None,
         chunk_size_frames: int | None = None,
         targets: torch.Tensor | None = None,
+        target_lengths: torch.Tensor | None = None,
+        regime_ids: torch.Tensor | None = None,
+        lang_ids: torch.Tensor | None = None,
+        latent_cutmix_prob: float = 0.0,
+        latent_cutmix_max_frames: int = 750,
+        latent_cutmix_rng: random.Random | None = None,
         normalize_waveform: bool = True,
     ) -> dict[str, object]:
-        """DDP-safe training forward executing encoder + Modules 1-3 + optional TDT head inside `forward()`."""
-        out = self.encode(
+        """DDP-safe training forward executing Stage A -> optional Latent-CutMix -> Stage B -> TDT."""
+        pre_hidden, pitch_preds, output_lengths, output_mask = self.extract_acoustic_features(
             waveform,
             input_lengths=input_lengths,
-            chunk_size_frames=chunk_size_frames,
             normalize_waveform=normalize_waveform,
         )
-        if targets is not None:
+        bsz, seq_len, _ = pre_hidden.shape
+        eff_out_lens = (
+            output_lengths
+            if output_lengths is not None
+            else torch.full((bsz,), seq_len, dtype=torch.long, device=pre_hidden.device)
+        )
+        eff_out_mask = (
+            output_mask
+            if output_mask is not None
+            else torch.ones((bsz, seq_len), dtype=torch.bool, device=pre_hidden.device)
+        )
+
+        eff_targets = targets
+        eff_target_lengths = target_lengths
+        frame_regime_ids: torch.Tensor | None = regime_ids
+        frame_lang_ids: torch.Tensor | None = lang_ids
+        switch_token_positions: list[list[int]] | None = None
+        num_latent_spliced = 0
+
+        if (
+            self.training
+            and latent_cutmix_prob > 0.0
+            and targets is not None
+            and target_lengths is not None
+            and regime_ids is not None
+            and lang_ids is not None
+        ):
+            cm = apply_latent_cutmix(
+                pre_hidden,
+                eff_out_lens,
+                targets,
+                target_lengths,
+                regime_ids,
+                lang_ids,
+                cutmix_prob=latent_cutmix_prob,
+                max_frames=latent_cutmix_max_frames,
+                rng=latent_cutmix_rng,
+            )
+            stage_b_in = cm.hidden
+            eff_out_lens = cm.output_lengths
+            eff_out_mask = cm.output_mask
+            eff_targets = cm.targets
+            eff_target_lengths = cm.target_lengths
+            frame_regime_ids = cm.frame_regime_ids
+            frame_lang_ids = cm.frame_lang_ids
+            switch_token_positions = cm.switch_token_positions
+            num_latent_spliced = cm.num_spliced
+        else:
+            stage_b_in = pre_hidden
+
+        out = self.encode_from_features(
+            stage_b_in,
+            output_lengths=eff_out_lens,
+            output_mask=eff_out_mask,
+            chunk_size_frames=chunk_size_frames,
+        )
+        out["pre_transformer_hidden"] = stage_b_in
+        out["pitch_preds"] = pitch_preds
+        out["pitch_output_mask"] = output_mask
+        out["effective_targets"] = eff_targets
+        out["effective_target_lengths"] = eff_target_lengths
+        out["frame_regime_ids"] = frame_regime_ids
+        out["frame_lang_ids"] = frame_lang_ids
+        out["num_latent_spliced"] = num_latent_spliced
+
+        if eff_targets is not None:
+            camel_reg = out["regime_probs"] if self.config.use_camel_lang_bias else None
             tok_logits, dur_logits = self.heads.tdt_logits(
-                out["encoder_out"], targets  # type: ignore[arg-type]
+                out["encoder_out"],  # type: ignore[arg-type]
+                eff_targets,
+                regime_probs=camel_reg,  # type: ignore[arg-type]
+                switch_token_positions=switch_token_positions,
+                predictor_reset_prob=self.config.predictor_reset_prob if self.training else 0.0,
+                predictor_scale_min=self.config.predictor_scale_min if self.training else 1.0,
             )
             out["tdt_token_logits"] = tok_logits
             out["tdt_duration_logits"] = dur_logits
@@ -760,11 +896,11 @@ class ClickFormerMini(nn.Module):
         state: StreamingEncoderState,
         *,
         normalize_waveform: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, StreamingEncoderState]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, StreamingEncoderState]:
         """Stateful streaming step for one chunk (e.g. 5,120 samples = 320 ms -> exact 16 frames).
 
         Returns:
-            `(enc_proj, regime_probs, ctc_logits, next_state)`
+            `(enc_proj, regime_probs, lang_probs, ctc_logits, next_state)`
         """
         if chunk_waveform.dim() == 2:
             chunk_waveform = chunk_waveform.unsqueeze(1)
@@ -807,8 +943,6 @@ class ClickFormerMini(nn.Module):
                 moe_gates_list.append(gates)
 
         hidden = self.layer_norm(hidden)
-        enc_proj = self.heads.joiner.project_encoder(hidden)
-        ctc_logits = self.heads.ctc_logits(hidden)
         regime_probs = (
             torch.stack(moe_gates_list, dim=0).mean(dim=0)
             if moe_gates_list
@@ -819,6 +953,10 @@ class ClickFormerMini(nn.Module):
                 dtype=hidden.dtype,
             )
         )
+        lang_probs = F.softmax(self.lang_head(hidden), dim=-1)
+        camel_reg = regime_probs if self.config.use_camel_lang_bias else None
+        enc_proj = self.heads.joiner.project_encoder(hidden, regime_probs=camel_reg)
+        ctc_logits = self.heads.ctc_logits(hidden)
 
         next_state = StreamingEncoderState(
             audio_tail=next_audio_tail,
@@ -833,7 +971,7 @@ class ClickFormerMini(nn.Module):
             cache_mask=next_cache_mask,
             is_first_chunk=torch.tensor(False, device=hidden.device, dtype=torch.bool),
         )
-        return enc_proj, regime_probs, ctc_logits, next_state
+        return enc_proj, regime_probs, lang_probs, ctc_logits, next_state
 
     def load_omniasr_state_dict(
         self,
@@ -880,7 +1018,7 @@ class ClickFormerMini(nn.Module):
         cnn_lr_mult: float = 0.1,
     ) -> list[dict[str, object]]:
         """Build differential LR param groups with `weight_decay = 0.0` on gates/biases/LayerNorms."""
-        new_prefixes = ("click_cnn.", "pitch_cnn.", "heads.")
+        new_prefixes = ("click_cnn.", "pitch_cnn.", "lang_head.", "heads.")
         no_decay_keywords = ("bias", "layer_norm", "norm", "alpha", "pitch_gate")
 
         groups: dict[tuple[float, float], list[nn.Parameter]] = {}

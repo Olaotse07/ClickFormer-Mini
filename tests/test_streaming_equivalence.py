@@ -19,6 +19,7 @@ from clickformer.model.clickformer_mini import (
     ClickFormerConfig,
     ClickFormerMini,
 )
+from clickformer.model.switch_core import SwitchTriggeredILMDampener
 from clickformer.model.tdt_head import TDTDecodeState, greedy_tdt_decode
 
 
@@ -75,6 +76,7 @@ def test_full_clickformer_streaming_matches_chunk_causal_offline_across_sink_wra
     with torch.no_grad():
         model.click_cnn.alpha.fill_(0.4)
         model.pitch_cnn.pitch_gate.fill_(0.3)
+        model.heads.joiner.lang_bias_proj.weight.normal_(std=0.05)
         for layer in model.layers:
             if layer.soft_moe is not None:
                 layer.soft_moe.b_all.weight.normal_(std=0.05)
@@ -93,36 +95,56 @@ def test_full_clickformer_streaming_matches_chunk_causal_offline_across_sink_wra
         ref = model.encode(padded_norm_full, chunk_size_frames=16, normalize_waveform=False)
         ref_enc_proj = ref["enc_proj"]
         ref_regime = ref["regime_probs"]
+        ref_lang = ref["lang_probs"]
 
-        # Live chunk-by-chunk streaming pass
+        # Live chunk-by-chunk streaming pass (including SWITCH-CORE ST-ILMD parity!)
         state = model.init_streaming_state(batch_size=1)
-        st_projs, st_regimes = [], []
+        st_projs, st_regimes, st_langs = [], [], []
         tdt_state: TDTDecodeState | None = None
+        st_ilmd = SwitchTriggeredILMDampener(num_langs=cfg.num_languages, switch_threshold=0.25)
         st_events = []
 
         for ch in raw_chunks:
-            ep, rp, _, state = model.encode_stream_chunk(ch, state, normalize_waveform=True)
+            ep, rp, lp, _, state = model.encode_stream_chunk(ch, state, normalize_waveform=True)
             assert ep.shape == (1, 16, cfg.tdt_joiner_dim)
+            assert lp.shape == (1, 16, cfg.num_languages)
             st_projs.append(ep)
             st_regimes.append(rp)
+            st_langs.append(lp)
             evs, tdt_state = greedy_tdt_decode(
-                ep, model.heads.predictor, model.heads.joiner, state=tdt_state
+                ep,
+                model.heads.predictor,
+                model.heads.joiner,
+                state=tdt_state,
+                lang_probs_chunk=lp,
+                st_ilmd=st_ilmd,
             )
             st_events.extend(evs)
 
         st_enc_proj = torch.cat(st_projs, dim=1)
         st_regime = torch.cat(st_regimes, dim=1)
+        st_lang = torch.cat(st_langs, dim=1)
 
-        # Also compare TDT decoded sequence against single-pass chunk-causal reference
-        ref_events, _ = greedy_tdt_decode(ref_enc_proj, model.heads.predictor, model.heads.joiner)
+        # Also compare TDT decoded sequence with ST-ILMD against single-pass chunk-causal reference
+        ref_ilmd = SwitchTriggeredILMDampener(num_langs=cfg.num_languages, switch_threshold=0.25)
+        ref_events, _ = greedy_tdt_decode(
+            ref_enc_proj,
+            model.heads.predictor,
+            model.heads.joiner,
+            lang_probs_chunk=ref_lang,
+            st_ilmd=ref_ilmd,
+        )
 
     max_proj_diff = float((ref_enc_proj - st_enc_proj).abs().max().item())
     max_reg_diff = float((ref_regime - st_regime).abs().max().item())
+    max_lang_diff = float((ref_lang - st_lang).abs().max().item())
     assert max_proj_diff < 1e-4, f"Streaming encoder parity failed: max_diff={max_proj_diff}"
     assert max_reg_diff < 1e-4, f"Streaming regime parity failed: max_diff={max_reg_diff}"
+    assert max_lang_diff < 1e-4, f"Streaming Frame-LAL parity failed: max_diff={max_lang_diff}"
     assert [(e.token_id, e.start_frame, e.end_frame) for e in st_events] == [
         (e.token_id, e.start_frame, e.end_frame) for e in ref_events
     ]
+    assert st_ilmd.switch_events == ref_ilmd.switch_events
 
 
 def test_differential_lr_and_zero_weight_decay_on_gates() -> None:

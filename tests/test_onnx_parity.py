@@ -64,10 +64,12 @@ def test_triple_onnx_export_fp32_conv1d_guard_and_parity(tmp_path: Path) -> None
         with torch.no_grad():
             pt_off = model.encode(test_wav, chunk_size_frames=None)
             pt_enc_proj = pt_off["enc_proj"].numpy()
+            pt_lang_probs = pt_off["lang_probs"].numpy()
             pt_ctc = pt_off["ctc_logits"].numpy()
 
-        ort_enc_proj, ort_regime = off_sess.run(None, {"waveform": test_wav.numpy()})
+        ort_enc_proj, ort_regime, ort_lang_probs = off_sess.run(None, {"waveform": test_wav.numpy()})
         assert float(np.max(np.abs(pt_enc_proj - ort_enc_proj))) < 1e-4
+        assert float(np.max(np.abs(pt_lang_probs - ort_lang_probs))) < 1e-4
 
         # 3. Bonus 1-file auxiliary CTC ONNX vs PyTorch parity
         ort_ctc = ctc_sess.run(["logits"], {"input_values": test_wav.numpy()})[0]
@@ -100,15 +102,19 @@ def test_triple_onnx_export_fp32_conv1d_guard_and_parity(tmp_path: Path) -> None
     for _ in range(3):
         chunk = torch.randn(1, 1, 5120)
         with torch.no_grad():
-            pt_ep, pt_rp, _, pt_state = model.encode_stream_chunk(chunk, pt_state)
+            pt_ep, pt_rp, pt_lp, _, pt_state = model.encode_stream_chunk(chunk, pt_state)
         # Also assert exact FP32 ONNX streaming encoder numerical parity against PyTorch!
         feed = {"chunk_waveform": chunk.numpy(), **session.enc_state}
         ort_outs = st_runner.encoder.run(None, feed)
         assert float(np.max(np.abs(pt_ep.numpy() - ort_outs[0]))) < 1e-4
         assert float(np.max(np.abs(pt_rp.numpy() - ort_outs[1]))) < 1e-4
+        assert float(np.max(np.abs(pt_lp.numpy() - ort_outs[2]))) < 1e-4
         out = session.push_chunk(chunk.numpy().reshape(-1))
         assert "active_regime_probs" in out
         assert len(out["active_regime_probs"]) == 4
+        assert "active_lang_probs" in out
+        assert len(out["active_lang_probs"]) == 13
+        assert "switch_events" in out
 
     # Also smoke-test INT8 streaming encoder end-to-end
     st_int8 = ClickFormerStreamingORT(

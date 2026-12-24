@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from clickformer.model.switch_core import SwitchTriggeredILMDampener
 from clickformer.tokenizer.build_sa_vocab import BLANK_ID
 
 DEFAULT_TDT_DURATIONS: tuple[int, ...] = (0, 1, 2, 3, 4)
@@ -97,10 +98,54 @@ class TDTPredictor(nn.Module):
         self,
         targets_with_sos: torch.Tensor,
         state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        switch_token_positions: Sequence[Sequence[int]] | None = None,
+        reset_prob: float = 0.0,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        """Run Predictor over `(B, U+1)` token IDs (column 0 = `blank_id` SOS)."""
+        """Run Predictor over `(B, U+1)` token IDs (column 0 = `blank_id` SOS).
+
+        During training, supports **SWITCH-CORE CS-Predictor Reset**: resets LSTM `(h, c)` to zero
+        and injects fresh `SOS = blank_id` at explicit `Latent-CutMix` switch boundaries
+        (`switch_token_positions`) and/or stochastic positions (`reset_prob > 0`), teaching the
+        Joiner and Predictor to switch cleanly into a new language with zero monolingual inertia.
+        """
         emb = self.embedding(targets_with_sos)
         out, next_state = self.lstm(emb, state)
+
+        if self.training and state is None and (switch_token_positions is not None or reset_prob > 0.0):
+            bsz, seq_u1 = targets_with_sos.shape
+            if seq_u1 >= 3:
+                out_cloned: torch.Tensor | None = None
+                for b in range(bsz):
+                    cuts: list[int] = []
+                    if switch_token_positions is not None and b < len(switch_token_positions):
+                        cuts.extend(int(c) for c in switch_token_positions[b] if 1 <= int(c) < seq_u1)
+                    if not cuts and reset_prob > 0.0 and float(torch.rand(()).item()) < reset_prob:
+                        cuts.append(int(torch.randint(1, seq_u1, ()).item()))
+                    if not cuts:
+                        continue
+                    cuts = sorted(set(cuts))
+                    if out_cloned is None:
+                        out_cloned = out.clone()
+                    # Re-encode each post-switch segment from fresh zero LSTM state + SOS token!
+                    seg_bounds = [*cuts, seq_u1]
+                    for s_idx in range(len(cuts)):
+                        c_start = seg_bounds[s_idx]
+                        c_end = seg_bounds[s_idx + 1]
+                        seg_len = c_end - c_start
+                        if seg_len <= 0:
+                            continue
+                        sos_tok = targets_with_sos.new_full((1, 1), self.blank_id)
+                        seg_ids = (
+                            torch.cat([sos_tok, targets_with_sos[b : b + 1, c_start + 1 : c_end]], dim=1)
+                            if seg_len > 1
+                            else sos_tok
+                        )
+                        seg_out, _ = self.lstm(self.embedding(seg_ids), None)
+                        out_cloned[b, c_start:c_end] = seg_out[0]
+                if out_cloned is not None:
+                    out = out_cloned
+
         return self.norm(out), next_state
 
     def step(
@@ -131,6 +176,7 @@ class TDTFactoredJoiner(nn.Module):
         joiner_dim: int = 512,
         vocab_size: int = 2048,
         durations: Sequence[int] = DEFAULT_TDT_DURATIONS,
+        num_regimes: int = 4,
     ) -> None:
         super().__init__()
         self.encoder_dim = encoder_dim
@@ -139,14 +185,26 @@ class TDTFactoredJoiner(nn.Module):
         self.vocab_size = vocab_size
         self.durations = tuple(int(d) for d in durations)
         self.num_durations = len(self.durations)
+        self.num_regimes = int(num_regimes)
 
         self.enc_proj = nn.Linear(encoder_dim, joiner_dim, bias=True)
+        # CAMEL-style router-to-joiner language-bias projection (4 -> 512 = 2,048 params, zero-init!).
+        # Folded directly inside `encoder_*.int8.onnx` -> ZERO extra joiner runtime ops!
+        self.lang_bias_proj = nn.Linear(self.num_regimes, joiner_dim, bias=False)
+        nn.init.zeros_(self.lang_bias_proj.weight)
         self.pred_proj = nn.Linear(predictor_dim, joiner_dim, bias=False)
         self.out_proj = nn.Linear(joiner_dim, vocab_size + self.num_durations, bias=True)
 
-    def project_encoder(self, enc_out: torch.Tensor) -> torch.Tensor:
-        """Project encoder states `(B, T, D_enc) -> (B, T, D_join)` (foldable into encoder ONNX)."""
-        return self.enc_proj(enc_out)
+    def project_encoder(
+        self,
+        enc_out: torch.Tensor,
+        regime_probs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Project encoder states `(B, T, D_enc) -> (B, T, D_join)` + optional CAMEL regime bias."""
+        proj = self.enc_proj(enc_out)
+        if regime_probs is not None:
+            proj = proj + self.lang_bias_proj(regime_probs.to(dtype=proj.dtype))
+        return proj
 
     def project_predictor(self, pred_out: torch.Tensor) -> torch.Tensor:
         """Project predictor states `(B, U+1, D_pred) -> (B, U+1, D_join)`."""
@@ -156,9 +214,12 @@ class TDTFactoredJoiner(nn.Module):
         self,
         enc_proj: torch.Tensor,
         pred_proj: torch.Tensor,
+        *,
+        pred_scale: torch.Tensor | float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse already-projected `(B, T, J)` and `(B, U+1, J)` -> `(tok_logits, dur_logits)`."""
-        joint = torch.tanh(enc_proj.unsqueeze(2) + pred_proj.unsqueeze(1))  # (B, T, U+1, J)
+        scaled_pred = pred_proj * pred_scale
+        joint = torch.tanh(enc_proj.unsqueeze(2) + scaled_pred.unsqueeze(1))  # (B, T, U+1, J)
         logits = self.out_proj(joint)  # (B, T, U+1, V + D)
         return logits[..., : self.vocab_size], logits[..., self.vocab_size :]
 
@@ -166,9 +227,16 @@ class TDTFactoredJoiner(nn.Module):
         self,
         enc_out: torch.Tensor,
         pred_out: torch.Tensor,
+        *,
+        regime_probs: torch.Tensor | None = None,
+        pred_scale: torch.Tensor | float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full factored joiner forward returning `(token_logits, duration_logits)`."""
-        return self.forward_projected(self.project_encoder(enc_out), self.project_predictor(pred_out))
+        return self.forward_projected(
+            self.project_encoder(enc_out, regime_probs=regime_probs),
+            self.project_predictor(pred_out),
+            pred_scale=pred_scale,
+        )
 
     def forward_step(
         self,
@@ -194,6 +262,7 @@ class HybridCTCTDTHead(nn.Module):
         joiner_dim: int = 512,
         durations: Sequence[int] = DEFAULT_TDT_DURATIONS,
         blank_id: int = BLANK_ID,
+        num_regimes: int = 4,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -214,6 +283,7 @@ class HybridCTCTDTHead(nn.Module):
             joiner_dim=joiner_dim,
             vocab_size=vocab_size,
             durations=self.durations,
+            num_regimes=num_regimes,
         )
 
     def ctc_logits(self, enc_out: torch.Tensor) -> torch.Tensor:
@@ -223,13 +293,35 @@ class HybridCTCTDTHead(nn.Module):
         self,
         enc_out: torch.Tensor,
         targets: torch.Tensor,
+        *,
+        regime_probs: torch.Tensor | None = None,
+        switch_token_positions: Sequence[Sequence[int]] | None = None,
+        predictor_reset_prob: float = 0.0,
+        predictor_scale_min: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(token_logits, duration_logits)` given encoder states & `(B, U)` target IDs."""
+        """Compute `(token_logits, duration_logits)` with optional SWITCH-CORE CS regularization."""
         bsz = targets.shape[0]
         sos = torch.full((bsz, 1), self.blank_id, dtype=targets.dtype, device=targets.device)
         targets_with_sos = torch.cat([sos, targets], dim=1)
-        pred_out, _ = self.predictor(targets_with_sos)
-        return self.joiner(enc_out, pred_out)
+        pred_out, _ = self.predictor(
+            targets_with_sos,
+            switch_token_positions=switch_token_positions,
+            reset_prob=predictor_reset_prob if self.training else 0.0,
+        )
+        pred_scale: torch.Tensor | float = 1.0
+        if self.training and predictor_scale_min < 1.0:
+            # Per-example stochastic Predictor attenuation keeps decode-time ST-ILMD 100% in-distribution
+            lo = max(0.0, float(predictor_scale_min))
+            draw = torch.rand((bsz, 1, 1), device=pred_out.device, dtype=pred_out.dtype)
+            # Apply attenuation on ~25% of batch items; keep 75% at full 1.0 strength
+            apply_mask = torch.rand((bsz, 1, 1), device=pred_out.device) < 0.25
+            pred_scale = torch.where(apply_mask, lo + (1.0 - lo) * draw, torch.ones_like(draw))
+        return self.joiner(
+            enc_out,
+            pred_out,
+            regime_probs=regime_probs,
+            pred_scale=pred_scale,
+        )
 
 
 def tdt_loss_reference(
@@ -504,6 +596,8 @@ def greedy_tdt_decode(
     joiner: TDTFactoredJoiner,
     *,
     state: TDTDecodeState | None = None,
+    lang_probs_chunk: torch.Tensor | None = None,
+    st_ilmd: SwitchTriggeredILMDampener | None = None,
     max_symbols_per_step: int = 8,
     logit_bias_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     on_token_emit: Callable[[int], None] | None = None,
@@ -514,20 +608,19 @@ def greedy_tdt_decode(
     - `d >= 1` whenever `<blank>` is emitted (eliminating blank+d=0 infinite loops).
     - `max_symbols_per_step` cap for non-blank `d = 0` emissions.
     - Exact cross-chunk duration carry-over (`skip_frames_remaining`).
-
-    Args:
-        enc_proj_chunk: Already-projected encoder frames `(1, T_chunk, joiner_dim)` or `(T_chunk, J)`.
-        predictor: `TDTPredictor`.
-        joiner: `TDTFactoredJoiner`.
-        state: Optional `TDTDecodeState` from previous chunk.
-        max_symbols_per_step: Max non-blank `d = 0` emissions allowed at one frame.
-        logit_bias_fn: Optional callable modifying `(V,)` token logits (e.g. Trie context biasing).
-        on_token_emit: Optional callback invoked when a non-blank token is emitted (advances Trie).
+    - Optional causal **SWITCH-CORE `ST-ILMD`**: scans `50 Hz` `lang_probs_chunk` frame-by-frame
+      and soft-decays `(h, c) <- (1 - gamma) * (h, c)` (plus SOS token reset) on live language
+      switches with bit-exact parity between offline chunk-causal and 320 ms streaming chunks!
     """
     if enc_proj_chunk.dim() == 2:
         enc_proj_chunk = enc_proj_chunk.unsqueeze(0)
     if enc_proj_chunk.shape[0] != 1:
         raise ValueError("greedy_tdt_decode operates on batch_size=1 streams.")
+
+    lang_np = None
+    if lang_probs_chunk is not None and st_ilmd is not None:
+        lp = lang_probs_chunk[0] if lang_probs_chunk.dim() == 3 else lang_probs_chunk
+        lang_np = lp.detach().float().cpu().numpy()
 
     device = enc_proj_chunk.device
     dtype = enc_proj_chunk.dtype
@@ -546,21 +639,46 @@ def greedy_tdt_decode(
         skip_rem = state.skip_frames_remaining
         global_offset = state.global_frame_offset
 
-    # Evaluate Predictor once for `last_token` to obtain initial `g_u`
-    tok_in = torch.tensor([[last_token]], dtype=torch.long, device=device)
-    g_u, next_h, next_c = predictor.step(tok_in, h, c)
-    g_vec = g_u[:, 0, :]  # (1, H)
-    # Note: only advance `(h, c)` to `(next_h, next_c)` when we actually consume `last_token`?
-    # Standard transducer convention: `(h, c)` IS the state AFTER feeding `last_token`,
-    # so on init (before feeding SOS) we step SOS once; on subsequent chunks we must NOT re-feed
-    # `last_token`! To keep chunk-boundary equivalence exact, `state` stores the state BEFORE
-    # feeding `last_token` — i.e., stepping `last_token` yields `g_vec` and `(next_h, next_c)`
-    # becomes the committed state ONLY when a new non-blank token is emitted!
+    scanned_until = 0
+
+    def _scan_ilmd_up_to(limit_exclusive: int) -> bool:
+        nonlocal scanned_until, h, c, last_token
+        if lang_np is None or st_ilmd is None:
+            return False
+        any_triggered = False
+        end_idx = min(t_chunk, limit_exclusive)
+        while scanned_until < end_idx:
+            trig, _ = st_ilmd.step_frame(lang_np[scanned_until], abs_frame=global_offset + scanned_until)
+            if trig:
+                any_triggered = True
+                retain = st_ilmd.retain_factor
+                h = h * retain
+                c = c * retain
+                if st_ilmd.decay_gamma >= 0.5:
+                    last_token = blank_id
+            scanned_until += 1
+        return any_triggered
+
     events: list[TDTTokenEvent] = []
     t = skip_rem
     symbols_on_frame = 0
 
+    # Scan frames up to initial `t` BEFORE evaluating initial Predictor step (bit-exact chunk parity!)
+    if t < t_chunk:
+        _scan_ilmd_up_to(t + 1)
+    else:
+        _scan_ilmd_up_to(t_chunk)
+
+    tok_in = torch.tensor([[last_token]], dtype=torch.long, device=device)
+    g_u, next_h, next_c = predictor.step(tok_in, h, c)
+    g_vec = g_u[:, 0, :]  # (1, H)
+
     while t < t_chunk:
+        if _scan_ilmd_up_to(t + 1):
+            tok_in = torch.tensor([[last_token]], dtype=torch.long, device=device)
+            g_u, next_h, next_c = predictor.step(tok_in, h, c)
+            g_vec = g_u[:, 0, :]
+
         enc_t = enc_proj_chunk[:, t, :]  # (1, J)
         tok_logits, dur_logits = joiner.forward_step(enc_t, g_vec)
         tok_1d = tok_logits[0]
@@ -593,23 +711,32 @@ def greedy_tdt_decode(
                     duration_frames=pred_dur,
                 )
             )
-            # Commit state transition and compute next predictor vector
+            # Commit state transition; advance frame first so any switch in skipped frames applies cleanly
             h, c = next_h, next_c
             last_token = pred_tok
             if on_token_emit is not None:
                 on_token_emit(pred_tok)
-            tok_in = torch.tensor([[last_token]], dtype=torch.long, device=device)
-            g_u, next_h, next_c = predictor.step(tok_in, h, c)
-            g_vec = g_u[:, 0, :]
 
             if pred_dur > 0:
                 t += pred_dur
                 symbols_on_frame = 0
+                if t < t_chunk:
+                    _scan_ilmd_up_to(t + 1)
             else:
                 symbols_on_frame += 1
                 if symbols_on_frame >= max_symbols_per_step:
                     t += 1
                     symbols_on_frame = 0
+                    if t < t_chunk:
+                        _scan_ilmd_up_to(t + 1)
+
+            if t < t_chunk:
+                tok_in = torch.tensor([[last_token]], dtype=torch.long, device=device)
+                g_u, next_h, next_c = predictor.step(tok_in, h, c)
+                g_vec = g_u[:, 0, :]
+
+    # Flush remaining tail frames in this chunk so EMA + switch state stays bit-exact across chunks!
+    _scan_ilmd_up_to(t_chunk)
 
     next_state = TDTDecodeState(
         h=h,

@@ -106,15 +106,27 @@ def compute_regime_supervision_loss(
     regime_ids: torch.Tensor,
     frame_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Masked 4-regime router cross-entropy loss (monolingual utterances only; CS masked as -100).
+    """Masked 4-regime router cross-entropy loss (supports 1D utterance or 2D frame-level targets).
 
-    Args:
-        router_logits: `(B, T, E)` logits from one Soft-MoE layer.
-        regime_ids: `(B,)` integer tensor in `{0, 1, 2, 3, -100}` (`-100` for code-switched clips).
-        frame_mask: Optional `(B, T)` boolean/int mask for valid non-padded frames.
+    Accepts EITHER:
+    - `1D` `(B,)` utterance-level regime IDs in `{0, 1, 2, 3, -100}` (monolingual clips; organic
+      unsegmented CS clips use `-100`), OR
+    - `2D` `(B, T)` frame-level `50 Hz` regime switch targets from `Latent-CutMix` / spliced CS
+      clips (e.g. `[0, 0, ..., -100, -100, 3, 3, ...]`), explicitly training the Soft-MoE router
+      to snap cleanly across mid-utterance language boundaries!
     """
     bsz, seq_len, num_experts = router_logits.shape
-    targets = regime_ids.unsqueeze(1).expand(bsz, seq_len).clone()  # (B, T)
+    if regime_ids.dim() == 1:
+        targets = regime_ids.unsqueeze(1).expand(bsz, seq_len).clone()  # (B, T)
+    elif regime_ids.dim() == 2:
+        t_align = min(seq_len, regime_ids.shape[1])
+        targets = torch.full(
+            (bsz, seq_len), REGIME_IGNORE_INDEX, dtype=torch.long, device=router_logits.device
+        )
+        targets[:, :t_align] = regime_ids[:, :t_align]
+    else:
+        raise ValueError(f"Expected 1D or 2D regime_ids, got shape {tuple(regime_ids.shape)}.")
+
     if frame_mask is not None:
         targets = targets.masked_fill(~frame_mask.bool(), REGIME_IGNORE_INDEX)
 
@@ -124,6 +136,45 @@ def compute_regime_supervision_loss(
 
     return F.cross_entropy(
         router_logits.reshape(-1, num_experts),
+        targets.reshape(-1),
+        ignore_index=REGIME_IGNORE_INDEX,
+    )
+
+
+def compute_frame_lal_loss(
+    lang_logits: torch.Tensor,
+    lang_ids: torch.Tensor,
+    frame_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """50 Hz 13-Language Frame-Level Language Alignment Loss (`Frame-LAL`, IEEE TASLP 2025).
+
+    Supervises the lightweight 13-language auxiliary head (`1024 -> 13`, 0.013M params) on BOTH
+    monolingual clips (`1D` `(B,)` labels) AND `Latent-CutMix` / spliced CS clips (`2D` `(B, T)`
+    exact frame-by-frame language labels with `-100` transition cushions at switch seams).
+    Enables live `50 Hz` detection of ALL 156 ordered SA language pairs — including intra-regime
+    switches like `eng <-> afr` and `zul <-> xho` — to drive Switch-Triggered ILM Dampening.
+    """
+    bsz, seq_len, num_langs = lang_logits.shape
+    if lang_ids.dim() == 1:
+        targets = lang_ids.unsqueeze(1).expand(bsz, seq_len).clone()
+    elif lang_ids.dim() == 2:
+        t_align = min(seq_len, lang_ids.shape[1])
+        targets = torch.full(
+            (bsz, seq_len), REGIME_IGNORE_INDEX, dtype=torch.long, device=lang_logits.device
+        )
+        targets[:, :t_align] = lang_ids[:, :t_align]
+    else:
+        raise ValueError(f"Expected 1D or 2D lang_ids, got shape {tuple(lang_ids.shape)}.")
+
+    if frame_mask is not None:
+        targets = targets.masked_fill(~frame_mask.bool(), REGIME_IGNORE_INDEX)
+
+    valid_mask = targets != REGIME_IGNORE_INDEX
+    if not valid_mask.any():
+        return lang_logits.new_zeros(())
+
+    return F.cross_entropy(
+        lang_logits.reshape(-1, num_langs),
         targets.reshape(-1),
         ignore_index=REGIME_IGNORE_INDEX,
     )

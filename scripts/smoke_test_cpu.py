@@ -8,11 +8,15 @@ from pathlib import Path
 
 import torch
 
-from clickformer import lang_to_regime_id
+from clickformer import lang_to_id, lang_to_regime_id
 from clickformer.export.to_onnx import export_clickformer_onnx
 from clickformer.model.clickformer_mini import ClickFormerConfig, ClickFormerMini
 from clickformer.model.pitch_branch import compute_pitch_distillation_loss
-from clickformer.model.soft_moe import compute_load_balance_loss, compute_regime_supervision_loss
+from clickformer.model.soft_moe import (
+    compute_frame_lal_loss,
+    compute_load_balance_loss,
+    compute_regime_supervision_loss,
+)
 from clickformer.model.tdt_head import (
     compute_ctc_loss_safe,
     compute_mcr_consistency_loss,
@@ -34,18 +38,22 @@ def main() -> None:
     targets = torch.tensor([[10, 22, 35, 41], [0, 0, 0, 0]], dtype=torch.long)
     tgt_lens = torch.tensor([4, 0], dtype=torch.long)
     regime_ids = torch.tensor([lang_to_regime_id("zul"), lang_to_regime_id(None, is_code_switched=True)])
+    lang_ids = torch.tensor([lang_to_id("zul"), lang_to_id(None, is_code_switched=True)])
 
-    # Dual-mode forward (offline + 320 ms chunk-causal streaming for in-place MCR-TDT)
+    # Dual-mode forward (offline + 320 ms chunk-causal streaming for in-place MCR-TDT & Frame-LAL)
     off = model.encode(wav, input_lengths=in_lens, chunk_size_frames=None)
     st = model.encode(wav, input_lengths=in_lens, chunk_size_frames=16)
 
     out_lens = off["output_lengths"]
     out_mask = off["output_mask"]
 
-    tok_logits, dur_logits = model.heads.tdt_logits(st["encoder_out"], targets)
+    tok_logits, dur_logits = model.heads.tdt_logits(
+        st["encoder_out"], targets, regime_probs=st["regime_probs"]
+    )
     loss_tdt = tdt_loss_reference(tok_logits, dur_logits, targets, out_lens, tgt_lens)
     loss_ctc = compute_ctc_loss_safe(st["ctc_logits"], targets, out_lens, tgt_lens)
     loss_mcr = compute_mcr_consistency_loss(st["ctc_logits"], off["ctc_logits"], frame_mask=out_mask)
+    loss_lal = compute_frame_lal_loss(st["lang_logits"], lang_ids, frame_mask=out_mask)
 
     t_enc = st["encoder_out"].shape[1]
     loss_f0 = compute_pitch_distillation_loss(
@@ -60,7 +68,15 @@ def main() -> None:
         compute_regime_supervision_loss(rl, regime_ids, frame_mask=out_mask) for rl in st["moe_router_logits"]
     ) / len(st["moe_router_logits"])
 
-    total_loss = loss_tdt + 0.3 * loss_ctc + 0.15 * loss_f0 + 0.05 * loss_reg + 0.01 * loss_bal + 0.25 * loss_mcr
+    total_loss = (
+        loss_tdt
+        + 0.3 * loss_ctc
+        + 0.15 * loss_f0
+        + 0.05 * loss_reg
+        + 0.01 * loss_bal
+        + 0.05 * loss_lal
+        + 0.25 * loss_mcr
+    )
     total_loss.backward()
 
     # Check optimizer param groups step cleanly

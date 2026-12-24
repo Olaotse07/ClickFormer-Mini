@@ -21,7 +21,14 @@ from dataclasses import dataclass
 
 import jiwer
 
-from clickformer import TARGET_LANGUAGES, canonicalize_lang
+from clickformer import LANG_TO_ID, TARGET_LANGUAGES, canonicalize_lang
+from clickformer.data.cs_synthesis import (
+    BANTU_LANGS,
+    GERMANIC_LANGS,
+    KHOE_LANGS,
+    NGUNI_LANGS,
+    SOTHO_VENDA_TSONGA_LANGS,
+)
 from clickformer.data.normalize import NormalizationConfig, normalize_text
 
 # Longest-first click-cluster regexes per language family
@@ -317,6 +324,7 @@ def compute_code_switching_metrics(
     hypotheses: Sequence[str],
     *,
     tagged_references: Sequence[str] | None = None,
+    tagged_word_refs: Sequence[Sequence[tuple[str, str]]] | None = None,
     cmis: Sequence[float] | None = None,
     norm_config: NormalizationConfig | None = None,
 ) -> dict[str, object]:
@@ -367,6 +375,222 @@ def compute_code_switching_metrics(
     return result
 
 
+def _switch_direction_bucket(from_lang: str, to_lang: str) -> str:
+    """Classify an ordered SA language switch `(from_lang -> to_lang)` into a directional bucket."""
+    if from_lang in KHOE_LANGS or to_lang in KHOE_LANGS:
+        return "khoe_switches"
+    if from_lang in BANTU_LANGS and to_lang in GERMANIC_LANGS:
+        return "bantu_to_germanic"
+    if from_lang in GERMANIC_LANGS and to_lang in BANTU_LANGS:
+        return "germanic_to_bantu"
+    if from_lang in NGUNI_LANGS and to_lang in SOTHO_VENDA_TSONGA_LANGS:
+        return "nguni_to_sotho_vt"
+    if from_lang in SOTHO_VENDA_TSONGA_LANGS and to_lang in NGUNI_LANGS:
+        return "sotho_vt_to_nguni"
+    if from_lang == "afr" and to_lang == "eng":
+        return "afr_to_eng"
+    if from_lang == "eng" and to_lang == "afr":
+        return "eng_to_afr"
+    return "intra_family"
+
+
+def build_tagged_word_refs_from_segments(
+    segments: Sequence[tuple[str, str]],
+    *,
+    norm_config: NormalizationConfig | None = None,
+) -> list[tuple[str, str]]:
+    """Convert `[(lang, text), ...]` segments into normalized `[(word, iso_lang), ...]` pairs."""
+    cfg = norm_config or NormalizationConfig()
+    tagged: list[tuple[str, str]] = []
+    for lang, text in segments:
+        iso = canonicalize_lang(lang)
+        for word in normalize_text(text, lang=iso, config=cfg).split():
+            tagged.append((word, iso))
+    return tagged
+
+
+def _align_word_ops(
+    ref: Sequence[str],
+    hyp: Sequence[str],
+) -> tuple[list[bool], list[int]]:
+    """Align `ref` and `hyp`, returning `(ref_is_error[0..N-1], ins_before_ref[0..N])`."""
+    n, m = len(ref), len(hyp)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    bt = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        dp[i][0] = i
+        bt[i][0] = 1
+    for j in range(1, m + 1):
+        dp[0][j] = j
+        bt[0][j] = 2
+    for i in range(1, n + 1):
+        r_tok = ref[i - 1]
+        for j in range(1, m + 1):
+            c_sub = dp[i - 1][j - 1] + (0 if r_tok == hyp[j - 1] else 1)
+            c_del = dp[i - 1][j] + 1
+            c_ins = dp[i][j - 1] + 1
+            best, op = c_sub, 0
+            if c_del < best:
+                best, op = c_del, 1
+            if c_ins < best:
+                best, op = c_ins, 2
+            dp[i][j] = best
+            bt[i][j] = op
+
+    ref_err = [False] * n
+    ins_before = [0] * (n + 1)
+    i, j = n, m
+    while i > 0 or j > 0:
+        op = bt[i][j]
+        if i > 0 and j > 0 and op == 0:
+            ref_err[i - 1] = ref[i - 1] != hyp[j - 1]
+            i -= 1
+            j -= 1
+        elif i > 0 and (j == 0 or op == 1):
+            ref_err[i - 1] = True
+            i -= 1
+        else:
+            ins_before[i] += 1
+            j -= 1
+    return ref_err, ins_before
+
+
+def compute_switch_aware_metrics(
+    tagged_word_refs: Sequence[Sequence[tuple[str, str]]],
+    hypotheses: Sequence[str],
+    *,
+    window_radius: int = 2,
+    norm_config: NormalizationConfig | None = None,
+) -> dict[str, object]:
+    """SWITCH-CORE Pillar 5: Switch-Aware Diagnostics (`SETER`, `SP-WER`, & Directional Matrix).
+
+    Grounded in *Beyond WER* (`arXiv:2609.11786`, Sep 2026) and *CS-WER* (`arXiv:2611.15691`,
+    Nov 2026) so aggregate WER never hides catastrophic collapse at language switch boundaries:
+    - `seter`: Switch-Entry Token Error Rate (error rate on the FIRST word entering the new language).
+    - `sp_wer`: Windowed Switch-Point WER (`±window_radius` words surrounding each switch boundary).
+    - `directional_matrix`: Per-direction `SETER` & `SP-WER` across `bantu_to_germanic`,
+      `germanic_to_bantu`, `nguni_to_sotho_vt`, `sotho_vt_to_nguni`, `afr_to_eng`, `eng_to_afr`,
+      `khoe_switches`, and `intra_family`.
+    """
+    if len(tagged_word_refs) != len(hypotheses):
+        raise ValueError("tagged_word_refs and hypotheses must have identical lengths.")
+    cfg = norm_config or NormalizationConfig()
+
+    total_switches = 0
+    total_entry_errors = 0
+    total_win_errors = 0
+    total_win_words = 0
+
+    dir_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])  # sw, entry_err, win_err, win_w
+    pair_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+
+    for word_lang_seq, hyp in zip(tagged_word_refs, hypotheses, strict=True):
+        if not word_lang_seq:
+            continue
+        ref_words = [
+            normalize_text(w, lang=canonicalize_lang(lg), config=cfg) for w, lg in word_lang_seq
+        ]
+        ref_langs = [canonicalize_lang(lg) for _, lg in word_lang_seq]
+        hyp_words = normalize_text(hyp, config=cfg).split()
+
+        ref_err, ins_before = _align_word_ops(ref_words, hyp_words)
+        n = len(ref_words)
+
+        for idx in range(1, n):
+            prev_l, curr_l = ref_langs[idx - 1], ref_langs[idx]
+            if prev_l == curr_l:
+                continue
+
+            entry_err = 1 if ref_err[idx] else 0
+            lo = max(0, idx - window_radius)
+            hi = min(n, idx + window_radius + 1)
+            win_words = hi - lo
+            win_errs = sum(1 for k in range(lo, hi) if ref_err[k]) + sum(
+                ins_before[k] for k in range(lo + 1, hi)
+            )
+
+            total_switches += 1
+            total_entry_errors += entry_err
+            total_win_errors += win_errs
+            total_win_words += win_words
+
+            bucket = _switch_direction_bucket(prev_l, curr_l)
+            dir_counts[bucket][0] += 1
+            dir_counts[bucket][1] += entry_err
+            dir_counts[bucket][2] += win_errs
+            dir_counts[bucket][3] += win_words
+
+            pair_key = f"{prev_l}->{curr_l}"
+            pair_counts[pair_key][0] += 1
+            pair_counts[pair_key][1] += entry_err
+            pair_counts[pair_key][2] += win_errs
+            pair_counts[pair_key][3] += win_words
+
+    def _summarize(entry: list[int]) -> dict[str, object]:
+        sw, e_err, w_err, w_n = entry
+        return {
+            "num_switches": sw,
+            "seter": round(e_err / float(sw), 6) if sw > 0 else None,
+            "sp_wer": round(w_err / float(w_n), 6) if w_n > 0 else None,
+        }
+
+    return {
+        "num_switches": total_switches,
+        "window_radius": int(window_radius),
+        "seter": round(total_entry_errors / float(total_switches), 6) if total_switches > 0 else None,
+        "sp_wer": round(total_win_errors / float(total_win_words), 6) if total_win_words > 0 else None,
+        "directional_matrix": {k: _summarize(v) for k, v in sorted(dir_counts.items())},
+        "per_pair": {k: _summarize(v) for k, v in sorted(pair_counts.items())},
+    }
+
+
+def compute_switch_detection_latency_ms(
+    lang_probs_2d: Sequence[Sequence[float]],
+    switch_frame: int,
+    target_lang: str,
+    *,
+    frame_ms: float = 20.0,
+    max_window_ms: float = 320.0,
+    min_consecutive_frames: int = 2,
+) -> dict[str, object]:
+    """Measure live `50 Hz` `Frame-LAL` switch detection latency (ms) after a true switch frame."""
+    iso = canonicalize_lang(target_lang)
+    target_id = LANG_TO_ID[iso]
+    total_frames = len(lang_probs_2d)
+    if switch_frame < 0 or switch_frame >= total_frames:
+        return {
+            "target_lang": iso,
+            "detected": False,
+            "detected_within_chunk": False,
+            "latency_ms": None,
+        }
+
+    streak = 0
+    for t in range(switch_frame, total_frames):
+        row = lang_probs_2d[t]
+        pred_id = max(range(len(row)), key=lambda idx: float(row[idx]))
+        if pred_id == target_id:
+            streak += 1
+            if streak >= min_consecutive_frames:
+                first_hit = t - min_consecutive_frames + 1
+                lat_ms = round((first_hit - switch_frame) * frame_ms, 2)
+                return {
+                    "target_lang": iso,
+                    "detected": True,
+                    "detected_within_chunk": lat_ms <= max_window_ms,
+                    "latency_ms": lat_ms,
+                }
+        else:
+            streak = 0
+
+    return {
+        "target_lang": iso,
+        "detected": False,
+        "detected_within_chunk": False,
+        "latency_ms": None,
+    }
+
+
 def compute_rtfx(total_audio_sec: float, total_compute_sec: float) -> dict[str, float]:
     """Compute both `RTF` (`compute / audio`, lower=better) and `PazaBench RTFx` (`audio / compute`)."""
     if total_audio_sec <= 0.0 or total_compute_sec <= 0.0:
@@ -386,6 +610,7 @@ def evaluate_predictions(
     *,
     is_telephony: Sequence[bool] | None = None,
     tagged_references: Sequence[str] | None = None,
+    tagged_word_refs: Sequence[Sequence[tuple[str, str]]] | None = None,
     cmis: Sequence[float] | None = None,
     entities: Sequence[str] | None = None,
     total_audio_sec: float | None = None,
@@ -470,6 +695,10 @@ def evaluate_predictions(
         report["code_switching"] = compute_code_switching_metrics(
             norm_refs, norm_hyps, tagged_references=tagged_references, cmis=cmis, norm_config=cfg
         )
+    if tagged_word_refs is not None:
+        report["switch_aware"] = compute_switch_aware_metrics(
+            tagged_word_refs, norm_hyps, norm_config=cfg
+        )
     if entities:
         report["entity_recall"] = compute_entity_hotword_recall(
             norm_refs, norm_hyps, entities, norm_config=cfg
@@ -531,6 +760,13 @@ def format_eval_markdown(report: dict[str, object], *, title: str = "ClickFormer
             extras.append(
                 f"- **Code-Switching `[[EN]]` Span Recall (`tokens={cs['switch_span_tokens']}`):** "
                 f"`{float(cs['switch_span_recall']) * 100:.2f}%`"
+            )
+    if "switch_aware" in report:
+        sa: dict[str, object] = report["switch_aware"]  # type: ignore[assignment]
+        if sa.get("seter") is not None and sa.get("sp_wer") is not None:
+            extras.append(
+                f"- **Switch-Aware Diagnostics (`switches={sa['num_switches']}`):** "
+                f"**SETER `{float(sa['seter']) * 100:.2f}%`** | **SP-WER (`±{sa['window_radius']}w`) `{float(sa['sp_wer']) * 100:.2f}%`**"
             )
     if "entity_recall" in report:
         er: dict[str, object] = report["entity_recall"]  # type: ignore[assignment]

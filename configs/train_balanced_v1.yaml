@@ -22,6 +22,11 @@ model:
   soft_moe_num_experts: 4
   soft_moe_rank: 32
   soft_moe_tau: 1.0
+  # SWITCH-CORE: 13-lang 50 Hz Frame-LAL + CAMEL Joiner bias + CS-Predictor Reset/Attenuation
+  num_languages: 13
+  use_camel_lang_bias: true
+  predictor_reset_prob: 0.15
+  predictor_scale_min: 0.35
   tdt_predictor_embed_dim: 384
   tdt_predictor_hidden_dim: 384
   tdt_predictor_layers: 2
@@ -40,6 +45,7 @@ loss:
   lambda_reg: 0.05
   lambda_bal: 0.01
   lambda_mcr: 0.25   # In-Place Mode-Consistency Regularization (offline stop_grad -> streaming)
+  lambda_lal: 0.05   # SWITCH-CORE: 50 Hz 13-language Frame-LAL supervision (drives live ST-ILMD)
 
 training:
   diagnostic_stop_step: 4000  # Step 2a gate (~$1.50 on 2x 4090): verify gates & router before full run
@@ -62,3 +68,6 @@ training:
     telephony_8k_prob: 0.22
     musan_rir_prob: 0.25
     empty_noise_prob: 0.015
+  switch_core:
+    latent_cutmix_prob: 0.30      # On-the-fly 50 Hz any-pair latent splicing (kills mic-seam shortcut!)
+    latent_cutmix_max_frames: 750 # <= 15.0 s cap keeps 24 GB RTX 4090 VRAM flat!

@@ -453,3 +453,218 @@ def build_any_pair_cs_manifest(
         )
 
     return created
+
+
+# SWITCH-CORE Pillar 4: SA Matrix-Language-Frame (MLF) Intra-Word & Clause CS Text Synthesis
+# Grounded in Script-Anchored Loanword Injection (`arXiv:2611.15691`, Nov 2026) and SECT
+# (`arXiv:2509.24310`, IEEE TASLP 2026). Synthesizes realistic SA urban intra-word switches
+# (`ngi-check-ile`, `ngicheckile`, `i-account`, `uku-confirm-a`, `ke tlo checka`, `gecall`)
+# strictly from Apache-2.0 monolingual manifests so Step 3 Fisher-anchored Predictor adaptation
+# learns intra-word transitions that audio splicing alone can never create!
+_NGUNI_VERB_FRAMES: tuple[tuple[str, str], ...] = (
+    ("ngi", "ile"),
+    ("si", "ile"),
+    ("ba", "ile"),
+    ("ndi", "ile"),
+    ("uku", "a"),
+    ("ngizo", "a"),
+    ("sizo", "a"),
+    ("bazo", "a"),
+    ("ngiya", "a"),
+    ("siya", "a"),
+    ("angika", "i"),
+)
+_NGUNI_NOUN_PREFIXES: tuple[str, ...] = (
+    "i", "ama", "e", "nge", "kwi", "kuma", "ne", "ye",
+)
+_SOTHO_VERB_FRAMES: tuple[tuple[str, str], ...] = (
+    ("ke tlo ", "a"),
+    ("o ka ", "a"),
+    ("re tshwanetse go ", "a"),
+    ("ba ile ba ", "a"),
+    ("ke batla go ", "a"),
+    ("re tla ", "a"),
+)
+_SOTHO_NOUN_PREPS: tuple[str, ...] = ("mo ", "ka ", "ko ", "tsa ", "ya ")
+_AFR_URBAN_FRAMES: tuple[tuple[str, str], ...] = (
+    ("ek gaan net die ", " check"),
+    ("ons moet die ", " confirm"),
+    ("kan jy asseblief my ", " update"),
+    ("hy het my ", " gestuur"),
+    ("sy het gou die ", " ge"),
+)
+_MLF_VERB_STEMS: tuple[str, ...] = (
+    "check", "confirm", "cancel", "submit", "register", "deliver", "verify", "reset",
+    "update", "upload", "download", "transfer", "deposit", "refund", "book", "call",
+    "text", "whatsapp", "email", "pay", "login", "connect", "fix", "finish", "start",
+    "apply", "approve", "collect", "order", "print", "record", "remind", "report",
+    "return", "save", "send", "share", "sign", "track", "wait",
+)
+_MLF_NOUN_STEMS: tuple[str, ...] = (
+    "account", "balance", "bank", "branch", "card", "cash", "clinic", "contract",
+    "data", "delivery", "details", "doctor", "document", "email", "ewallet", "hospital",
+    "insurance", "invoice", "laptop", "license", "loadshedding", "manager", "meeting",
+    "message", "meter", "network", "number", "office", "order", "parcel", "password",
+    "patient", "payment", "phone", "policy", "price", "receipt", "reference", "refund",
+    "rent", "salary", "schedule", "school", "signal", "statement", "status", "system",
+    "taxi", "ticket", "transfer", "voucher", "wallet", "whatsapp", "wifi",
+)
+
+
+def _synthesize_mlf_hybrid_token(rng: random.Random, family: str, extra_stems: Sequence[str]) -> str:
+    """Create one linguistically grounded SA Matrix-Language-Frame (MLF) intra-word switch."""
+    if family == "nguni":
+        if rng.random() < 0.55:
+            pre, suf = rng.choice(_NGUNI_VERB_FRAMES)
+            stem = rng.choice(_MLF_VERB_STEMS)
+            # Emit both hyphenated (`ngi-check-ile`) & conjunctive (`ngicheckile`) orthographic forms
+            if rng.random() < 0.5:
+                return f"{pre}-{stem}-{suf}"
+            return f"{pre}{stem}{suf}"
+        pre = rng.choice(_NGUNI_NOUN_PREFIXES)
+        stem = rng.choice(extra_stems) if (extra_stems and rng.random() < 0.35) else rng.choice(_MLF_NOUN_STEMS)
+        loc_suf = "ini" if (pre == "e" and rng.random() < 0.45) else ""
+        if rng.random() < 0.55:
+            return f"{pre}-{stem}" + (f"-{loc_suf}" if loc_suf else "")
+        return f"{pre}{stem}{loc_suf}"
+
+    if family == "sotho_vt":
+        if rng.random() < 0.60:
+            pre, suf = rng.choice(_SOTHO_VERB_FRAMES)
+            stem = rng.choice(_MLF_VERB_STEMS)
+            return f"{pre}{stem}{suf}" if rng.random() < 0.65 else f"{pre}{stem}"
+        prep = rng.choice(_SOTHO_NOUN_PREPS)
+        stem = rng.choice(extra_stems) if (extra_stems and rng.random() < 0.35) else rng.choice(_MLF_NOUN_STEMS)
+        return f"{prep}{stem}eng" if (prep == "mo " and rng.random() < 0.4) else f"{prep}{stem}"
+
+    # Afrikaans <-> English urban verb/noun blending
+    pre, suf = rng.choice(_AFR_URBAN_FRAMES)
+    if suf.endswith(" ge"):
+        return f"{pre}{rng.choice(_MLF_NOUN_STEMS)} ge{rng.choice(_MLF_VERB_STEMS)}"
+    return f"{pre}{rng.choice(_MLF_NOUN_STEMS)}{suf}"
+
+
+def generate_sa_mlf_cs_text_corpus(
+    train_records: Sequence[ManifestRecord],
+    output_path: str | Path,
+    *,
+    num_lines: int = 20000,
+    seed: int = 42,
+) -> dict[str, int]:
+    """Generate SWITCH-CORE Step 3 text adaptation corpus strictly from Apache-2.0 train manifests.
+
+    Composition:
+      - 40% SA Matrix-Language-Frame (MLF) intra-word & morphosyntactic hybrids embedded inside
+        real Bantu/Afrikaans sentences (`ngi-check-ile`, `i-account`, `ke tlo checka`, `geconfirm`)
+      - 40% Stratified ANY-PAIR clause-level CS across ALL available pairs (including `A -> B -> A`)
+      - 20% Monolingual anchor replay across all 13 languages
+    """
+    by_lang: dict[str, list[str]] = defaultdict(list)
+    for rec in train_records:
+        if rec.split == "train" and not rec.is_empty_noise and rec.text.strip():
+            by_lang[rec.lang].append(rec.text.strip())
+
+    avail = sorted(by_lang)
+    if not avail:
+        return {"total_lines": 0, "mlf_hybrids": 0, "any_pair_clauses": 0, "monolingual_replay": 0}
+
+    # Mine domain stems (4+ alpha chars) from English & Afrikaans train transcripts
+    extra_stems_set: set[str] = set()
+    for glang in ("eng", "afr"):
+        for txt in by_lang.get(glang, [])[:2000]:
+            for w in txt.split():
+                if w.isalpha() and 4 <= len(w) <= 12:
+                    extra_stems_set.add(w)
+    extra_stems = sorted(extra_stems_set)
+
+    # Stratified directional pairs for clause-level any-pair CS
+    bantu_x_germ = [
+        (a, b)
+        for a in avail
+        for b in avail
+        if a != b and ((a in BANTU_LANGS and b in GERMANIC_LANGS) or (a in GERMANIC_LANGS and b in BANTU_LANGS))
+    ]
+    nguni_x_sotho = [
+        (a, b)
+        for a in avail
+        for b in avail
+        if a != b
+        and (
+            (a in NGUNI_LANGS and b in SOTHO_VENDA_TSONGA_LANGS)
+            or (a in SOTHO_VENDA_TSONGA_LANGS and b in NGUNI_LANGS)
+        )
+    ]
+    germ_pairs = [(a, b) for a in avail for b in avail if a != b and a in GERMANIC_LANGS and b in GERMANIC_LANGS]
+    other_pairs = [
+        (a, b)
+        for a in avail
+        for b in avail
+        if a != b and (a, b) not in bantu_x_germ and (a, b) not in nguni_x_sotho and (a, b) not in germ_pairs
+    ]
+    buckets = [(w, p) for w, p in ((0.45, bantu_x_germ), (0.25, nguni_x_sotho), (0.15, germ_pairs), (0.15, other_pairs)) if p]
+
+    rng = random.Random(seed)
+    n_mlf = int(round(num_lines * 0.40))
+    n_clause = int(round(num_lines * 0.40)) if buckets else 0
+    n_mono = max(0, num_lines - n_mlf - n_clause)
+
+    lines: list[str] = []
+
+    # 1. SA Matrix-Language-Frame (MLF) intra-word hybrids spliced into natural matrix clauses
+    nguni_avail = [lang for lang in avail if lang in NGUNI_LANGS]
+    sotho_avail = [lang for lang in avail if lang in SOTHO_VENDA_TSONGA_LANGS]
+    afr_avail = [lang for lang in avail if lang == "afr"]
+    mlf_families = [
+        fam
+        for fam, pool in (("nguni", nguni_avail), ("sotho_vt", sotho_avail), ("afr", afr_avail))
+        if pool
+    ] or ["nguni"]
+
+    for _ in range(n_mlf):
+        fam = rng.choice(mlf_families)
+        hybrid = _synthesize_mlf_hybrid_token(rng, fam, extra_stems)
+        pool = nguni_avail if fam == "nguni" else (sotho_avail if fam == "sotho_vt" else afr_avail)
+        if pool:
+            base_sent = rng.choice(by_lang[rng.choice(pool)])
+            words = base_sent.split()
+            if len(words) >= 2:
+                pos = rng.randint(1, len(words) - 1)
+                line = " ".join([*words[:pos], hybrid, *words[pos:]])
+            else:
+                line = f"{base_sent} {hybrid}"
+        else:
+            line = hybrid
+        lines.append(line.strip())
+
+    # 2. Stratified ANY-PAIR clause-level CS across all 156 ordered pairs (with 35% A -> B -> A)
+    bucket_weights = [w for w, _ in buckets]
+    bucket_pools = [p for _, p in buckets]
+    for _ in range(n_clause):
+        b_idx = rng.choices(range(len(bucket_pools)), weights=bucket_weights, k=1)[0]
+        la, lb = rng.choice(bucket_pools[b_idx])
+        wa = rng.choice(by_lang[la]).split()
+        wb = rng.choice(by_lang[lb]).split()
+        span_a = wa[: rng.randint(1, max(1, min(6, len(wa))))]
+        span_b = wb[: rng.randint(1, max(1, min(6, len(wb))))]
+        if rng.random() < 0.35:
+            wc = rng.choice(by_lang[la]).split()
+            span_c = wc[: rng.randint(1, max(1, min(5, len(wc))))]
+            lines.append(" ".join([*span_a, *span_b, *span_c]))
+        else:
+            lines.append(" ".join([*span_a, *span_b]))
+
+    # 3. Balanced monolingual replay across all available languages
+    for i in range(n_mono):
+        lang = avail[i % len(avail)]
+        lines.append(rng.choice(by_lang[lang]))
+
+    rng.shuffle(lines)
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {
+        "total_lines": len(lines),
+        "mlf_hybrids": n_mlf,
+        "any_pair_clauses": n_clause,
+        "monolingual_replay": n_mono,
+    }

@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from clickformer import canonicalize_lang, lang_to_regime_id
+from clickformer import canonicalize_lang, lang_to_id, lang_to_regime_id
 
 
 class SpeakerLeakageError(ValueError):
@@ -61,6 +61,13 @@ class ManifestRecord:
         if self.is_code_switched or self.is_empty_noise:
             return lang_to_regime_id(None, is_code_switched=True)
         return lang_to_regime_id(self.lang, is_code_switched=False)
+
+    @property
+    def lang_id(self) -> int:
+        """SWITCH-CORE 13-language `Frame-LAL` label (`0..12`), or `-100` for CS / empty noise."""
+        if self.is_code_switched or self.is_empty_noise:
+            return lang_to_id(None, is_code_switched=True)
+        return lang_to_id(self.lang, is_code_switched=False)
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

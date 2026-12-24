@@ -29,15 +29,15 @@ from clickformer.model.pitch_branch import PitchCNNCache
 
 
 class _OfflineTDTEncoderWrapper(nn.Module):
-    """Exports stateless offline encoder emitting `(enc_proj, regime_probs)` (aux CTC stripped)."""
+    """Exports stateless offline encoder emitting `(enc_proj, regime_probs, lang_probs)`."""
 
     def __init__(self, model: ClickFormerMini) -> None:
         super().__init__()
         self.model = model
 
-    def forward(self, waveform: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, waveform: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         out = self.model.encode(waveform, chunk_size_frames=None, normalize_waveform=True)
-        return out["enc_proj"], out["regime_probs"]  # type: ignore[return-value]
+        return out["enc_proj"], out["regime_probs"], out["lang_probs"]  # type: ignore[return-value]
 
 
 class _StreamingTDTEncoderWrapper(nn.Module):
@@ -84,12 +84,13 @@ class _StreamingTDTEncoderWrapper(nn.Module):
             cache_mask=cache_mask,
             is_first_chunk=is_first_chunk,
         )
-        enc_proj, regime_probs, _, nxt = self.model.encode_stream_chunk(
+        enc_proj, regime_probs, lang_probs, _, nxt = self.model.encode_stream_chunk(
             chunk_waveform, state, normalize_waveform=True
         )
         return (
             enc_proj,
             regime_probs,
+            lang_probs,
             nxt.audio_tail,
             nxt.ema_mean,
             nxt.ema_sq,
@@ -217,11 +218,12 @@ def export_clickformer_onnx(
             opset_version=opset,
             do_constant_folding=True,
             input_names=["waveform"],
-            output_names=["enc_proj", "regime_probs"],
+            output_names=["enc_proj", "regime_probs", "lang_probs"],
             dynamic_axes={
                 "waveform": {0: "batch_size", 2: "num_samples"},
                 "enc_proj": {0: "batch_size", 1: "num_frames"},
                 "regime_probs": {0: "batch_size", 1: "num_frames"},
+                "lang_probs": {0: "batch_size", 1: "num_frames"},
             },
         )
 
@@ -248,7 +250,12 @@ def export_clickformer_onnx(
         init_state.is_first_chunk,
     )
     st_in_names = ["chunk_waveform", *STREAM_STATE_NAMES]
-    st_out_names = ["enc_proj", "regime_probs", *(f"next_{n}" for n in STREAM_STATE_NAMES)]
+    st_out_names = [
+        "enc_proj",
+        "regime_probs",
+        "lang_probs",
+        *(f"next_{n}" for n in STREAM_STATE_NAMES),
+    ]
     with torch.no_grad():
         torch.onnx.export(
             _StreamingTDTEncoderWrapper(model),

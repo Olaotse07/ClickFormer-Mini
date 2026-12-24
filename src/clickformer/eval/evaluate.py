@@ -31,6 +31,7 @@ from clickformer.export.tdt_ort import ClickFormerOfflineORT
 from clickformer.export.tdt_stream_ort import ClickFormerStreamingORT
 from clickformer.model.click_cnn import OMNIASR_RF
 from clickformer.model.clickformer_mini import ClickFormerConfig, ClickFormerMini
+from clickformer.model.switch_core import SwitchTriggeredILMDampener
 from clickformer.model.tdt_head import greedy_tdt_decode
 from clickformer.train.trainer import CHUNK_KEY_TO_FRAMES
 
@@ -98,11 +99,19 @@ def evaluate_pytorch_model(
             hyp_text = sp.decode(tok_ids)
         elif head == "tdt":
             enc_proj: torch.Tensor = enc_out["enc_proj"]  # type: ignore[assignment]
+            lang_probs: torch.Tensor | None = enc_out.get("lang_probs")  # type: ignore[assignment]
             booster = PrefixTrieBooster(sp, hotwords, boost_score=boost_score) if hotwords else None
+            st_ilmd = (
+                SwitchTriggeredILMDampener(num_langs=int(lang_probs.shape[-1]))
+                if lang_probs is not None
+                else None
+            )
             events, _ = greedy_tdt_decode(
                 enc_proj,
                 model.heads.predictor,
                 model.heads.joiner,
+                lang_probs_chunk=lang_probs,
+                st_ilmd=st_ilmd,
                 logit_bias_fn=None if booster is None else booster.bias_logits,
                 on_token_emit=None if booster is None else booster.advance,
             )
