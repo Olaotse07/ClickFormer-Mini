@@ -21,6 +21,7 @@ from clickformer.data.augment import (
     synthesize_empty_noise_clip,
 )
 from clickformer.data.cs_synthesis import (
+    build_any_pair_cs_manifest,
     build_synthetic_cs_manifest,
     crossfade_stitch_waveforms,
     mine_organic_code_switching,
@@ -195,6 +196,33 @@ def test_organic_cs_mining_and_crossfade_synthesis(tmp_path: Path) -> None:
     synth = build_synthetic_cs_manifest([flagged[1]], [flagged[2]], tmp_path / "cs_wavs", num_samples=2)
     assert len(synth) == 2
     assert all(r.is_code_switched and r.regime_id == REGIME_IGNORE_INDEX for r in synth)
+
+    # Verify ANY-PAIR switching covers Nguni<->Sotho, Bantu<->{eng,afr}, afr<->eng, naq<->any & A->B->A!
+    w_clip = _write_tone_wav(tmp_path / "short.wav", duration_sec=1.2, freq_hz=190.0)
+    multi_train = [
+        ManifestRecord(f"r_{lg}", w_clip, f"hello {lg}", f"hello {lg}", lg, f"spk_{lg}", "unit", "train", 1.2)
+        for lg in ("zul", "xho", "sot", "tsn", "ven", "tso", "afr", "eng", "naq")
+    ]
+    any_cs = build_any_pair_cs_manifest(
+        multi_train, tmp_path / "cs_any", num_samples=60, max_duration_sec=10.0, triple_switch_prob=0.35, seed=123
+    )
+    assert len(any_cs) == 60
+    assert all(r.is_code_switched and r.regime_id == REGIME_IGNORE_INDEX for r in any_cs)
+    sub_splits = [r.sub_split for r in any_cs]
+    # Confirm all 4 switching categories + 3-segment A->B->A switches actually occurred!
+    assert any(s.startswith(("afr_eng", "eng_afr")) for s in sub_splits)
+    assert any(
+        (s.split("_")[0] in {"zul", "xho"} and s.split("_")[1] in {"sot", "tsn", "ven", "tso"})
+        or (s.split("_")[0] in {"sot", "tsn", "ven", "tso"} and s.split("_")[1] in {"zul", "xho"})
+        for s in sub_splits
+    )
+    assert any(
+        (s.split("_")[0] in {"zul", "xho", "sot", "tsn", "ven", "tso"} and s.split("_")[1] in {"eng", "afr"})
+        or (s.split("_")[0] in {"eng", "afr"} and s.split("_")[1] in {"zul", "xho", "sot", "tsn", "ven", "tso"})
+        for s in sub_splits
+    )
+    assert any("naq" in s.split("_") for s in sub_splits)
+    assert any(len(s.split("_")) == 3 for s in sub_splits)
 
 
 def test_vad_long_track_consensus_filter_and_ctc_30s_splitter(tmp_path: Path) -> None:

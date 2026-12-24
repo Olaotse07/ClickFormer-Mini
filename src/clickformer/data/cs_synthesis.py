@@ -76,9 +76,11 @@ _BANTU_HYBRID_RE = re.compile(
     r"^(?:ngi|si|ni|ba|ku|uku|ama|izi|imi|ubu|umu|esi|ezi|nge|nga|kwa|ka|le|li|e|i|u|o)-([a-z]{3,})$"
 )
 
-BANTU_LANGS: frozenset[str] = frozenset(
-    {"zul", "xho", "ssw", "nbl", "nde", "nso", "sot", "tsn", "tso", "ven"}
-)
+NGUNI_LANGS: frozenset[str] = frozenset({"zul", "xho", "ssw", "nbl", "nde"})
+SOTHO_VENDA_TSONGA_LANGS: frozenset[str] = frozenset({"nso", "sot", "tsn", "tso", "ven"})
+GERMANIC_LANGS: frozenset[str] = frozenset({"afr", "eng"})
+KHOE_LANGS: frozenset[str] = frozenset({"naq"})
+BANTU_LANGS: frozenset[str] = NGUNI_LANGS | SOTHO_VENDA_TSONGA_LANGS
 
 
 def detect_english_switches_in_bantu(
@@ -232,22 +234,27 @@ def build_synthetic_cs_manifest(
     if not b_langs or not e_langs:
         return []
 
+    # Full Cartesian product avoids modulo-GCD blind spots (e.g., 10 Bantu x 2 Germanic)
+    all_pairs = [(bl, el) for bl in b_langs for el in e_langs if bl != el]
+    if not all_pairs:
+        return []
+    rng.shuffle(all_pairs)
+
     created: list[ManifestRecord] = []
     attempts = 0
     max_attempts = num_samples * 5
 
     while len(created) < num_samples and attempts < max_attempts:
+        bl, el = all_pairs[attempts % len(all_pairs)]
         attempts += 1
-        bl = b_langs[attempts % len(b_langs)]
-        el = e_langs[attempts % len(e_langs)]
         rec_a = rng.choice(bantu_by_lang[bl])
         rec_b = rng.choice(emb_by_lang[el])
 
         if rec_a.duration_sec + rec_b.duration_sec > max_duration_sec:
             continue
 
-        # Randomly alternate Bantu -> Eng/Afr and Eng/Afr -> Bantu ordering
-        first, second = (rec_a, rec_b) if rng.random() < 0.65 else (rec_b, rec_a)
+        # Randomly alternate A -> B and B -> A ordering
+        first, second = (rec_a, rec_b) if rng.random() < 0.55 else (rec_b, rec_a)
 
         wav_1, sr1 = sf.read(first.audio_path, dtype="float32")
         wav_2, sr2 = sf.read(second.audio_path, dtype="float32")
@@ -281,7 +288,7 @@ def build_synthetic_cs_manifest(
                 audio_path=str(out_wav),
                 text=f"{first.text.strip()} {second.text.strip()}",
                 raw_text=f"{first.raw_text.strip()} {second.raw_text.strip()}",
-                lang=bl,  # Track primary Bantu matrix language for manifest stats; regime_id=-100!
+                lang=first.lang,
                 speaker_id=f"cs_synth:{first.speaker_id}+{second.speaker_id}",
                 dataset="cs_synthetic",
                 split="train",
@@ -289,6 +296,158 @@ def build_synthetic_cs_manifest(
                 sample_rate=sample_rate,
                 is_telephony=False,
                 sub_split=f"{first.lang}_{second.lang}",
+                is_code_switched=True,
+            )
+        )
+
+    return created
+
+
+def _load_mono_16k(path: str, sample_rate: int = 16000) -> np.ndarray:
+    wav, sr = sf.read(path, dtype="float32")
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    if sr != sample_rate:
+        wav = resample_audio(wav, sr, sample_rate)
+    return wav
+
+
+def build_any_pair_cs_manifest(
+    train_records: Sequence[ManifestRecord],
+    output_dir: str | Path,
+    *,
+    num_samples: int = 100,
+    max_duration_sec: float = 14.0,
+    crossfade_ms: float = 50.0,
+    triple_switch_prob: float = 0.30,
+    sample_rate: int = 16000,
+    shared_channel_augmenter: ClickFormerAudioAugmenter | None = None,
+    seed: int = 42,
+) -> list[ManifestRecord]:
+    """Generate balanced ANY-PAIR Southern African CS utterances across all 13 languages.
+
+    Explicitly covers every real-world SA switching pattern in BOTH directions (plus `A -> B -> A`
+    mid-sentence return switches when duration fits `<= max_duration_sec`):
+      - ~45% Bantu (all 10 Nguni + Sotho/Venda/Tsonga) <-> Germanic (`eng`, `afr`)
+      - ~25% Nguni (`zul, xho, ssw, nbl, nde`) <-> Sotho/Venda/Tsonga (`nso, sot, tsn, tso, ven`)
+      - ~15% Afrikaans (`afr`) <-> English (`eng`)
+      - ~15% Khoekhoegowab (`naq`) <-> any + intra-family switches (e.g. `zul <-> xho`, `sot <-> tsn`)
+
+    Every generated record is tagged `is_code_switched=True` so Module 3's 50 Hz Soft-MoE masks
+    monolingual regime supervision (`-100`) and learns fluid frame-level transitions across any pair!
+    """
+    if not train_records or num_samples <= 0:
+        return []
+
+    by_lang: dict[str, list[ManifestRecord]] = defaultdict(list)
+    for rec in train_records:
+        if rec.split == "train" and not rec.is_empty_noise and not rec.is_code_switched and rec.text.strip():
+            by_lang[rec.lang].append(rec)
+
+    avail = sorted(by_lang)
+    if len(avail) < 2:
+        return []
+
+    # Build stratified directional pair buckets covering ALL available pairs
+    bantu_x_germ: list[tuple[str, str]] = []
+    nguni_x_sotho: list[tuple[str, str]] = []
+    germ_pair: list[tuple[str, str]] = []
+    other_pairs: list[tuple[str, str]] = []
+
+    for la in avail:
+        for lb in avail:
+            if la == lb:
+                continue
+            pair = (la, lb)
+            if (la in BANTU_LANGS and lb in GERMANIC_LANGS) or (la in GERMANIC_LANGS and lb in BANTU_LANGS):
+                bantu_x_germ.append(pair)
+            elif (la in NGUNI_LANGS and lb in SOTHO_VENDA_TSONGA_LANGS) or (
+                la in SOTHO_VENDA_TSONGA_LANGS and lb in NGUNI_LANGS
+            ):
+                nguni_x_sotho.append(pair)
+            elif la in GERMANIC_LANGS and lb in GERMANIC_LANGS:
+                germ_pair.append(pair)
+            else:
+                other_pairs.append(pair)
+
+    raw_buckets: list[tuple[float, list[tuple[str, str]]]] = [
+        (0.45, bantu_x_germ),
+        (0.25, nguni_x_sotho),
+        (0.15, germ_pair),
+        (0.15, other_pairs),
+    ]
+    active_buckets = [(w, pairs) for w, pairs in raw_buckets if pairs]
+    if not active_buckets:
+        return []
+
+    rng = random.Random(seed)
+    bucket_weights = [w for w, _ in active_buckets]
+    bucket_lists = [list(pairs) for _, pairs in active_buckets]
+    for blist in bucket_lists:
+        rng.shuffle(blist)
+    bucket_cursors = [0] * len(bucket_lists)
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    created: list[ManifestRecord] = []
+    attempts = 0
+    max_attempts = num_samples * 6
+
+    while len(created) < num_samples and attempts < max_attempts:
+        attempts += 1
+        b_idx = rng.choices(range(len(bucket_lists)), weights=bucket_weights, k=1)[0]
+        pairs_pool = bucket_lists[b_idx]
+        la, lb = pairs_pool[bucket_cursors[b_idx] % len(pairs_pool)]
+        bucket_cursors[b_idx] += 1
+
+        rec_a = rng.choice(by_lang[la])
+        rec_b = rng.choice(by_lang[lb])
+
+        # Optional 3-segment matrix-return switch (`A -> B -> A`, e.g., Zulu -> English -> Zulu)
+        chain: list[ManifestRecord] = [rec_a, rec_b]
+        if rng.random() < triple_switch_prob and len(by_lang[la]) >= 1:
+            rec_c = rng.choice(by_lang[la])
+            if rec_a.duration_sec + rec_b.duration_sec + rec_c.duration_sec <= max_duration_sec:
+                chain.append(rec_c)
+
+        if sum(r.duration_sec for r in chain) > max_duration_sec:
+            continue
+
+        stitched = _load_mono_16k(chain[0].audio_path, sample_rate)
+        for nxt in chain[1:]:
+            nxt_wav = _load_mono_16k(nxt.audio_path, sample_rate)
+            stitched = crossfade_stitch_waveforms(
+                stitched, nxt_wav, sample_rate=sample_rate, crossfade_ms=crossfade_ms, match_loudness=True
+            )
+
+        if shared_channel_augmenter is not None:
+            stitched = shared_channel_augmenter(stitched, is_telephony=False)
+
+        dur_sec = float(stitched.shape[0]) / float(sample_rate)
+        if dur_sec > max_duration_sec or dur_sec < 1.0:
+            continue
+
+        idx = len(created)
+        lang_tag = "_".join(r.lang for r in chain)
+        rec_id = f"cs_any_{lang_tag}_{idx:06d}"
+        out_wav = out_root / f"{rec_id}.wav"
+        sf.write(str(out_wav), stitched, sample_rate)
+
+        created.append(
+            ManifestRecord(
+                id=rec_id,
+                audio_path=str(out_wav),
+                text=" ".join(r.text.strip() for r in chain),
+                raw_text=" ".join(r.raw_text.strip() for r in chain),
+                lang=chain[0].lang,
+                speaker_id="cs_synth:" + "+".join(r.speaker_id for r in chain),
+                dataset="cs_synthetic",
+                split="train",
+                duration_sec=round(dur_sec, 4),
+                sample_rate=sample_rate,
+                is_telephony=False,
+                sub_split=lang_tag,
                 is_code_switched=True,
             )
         )

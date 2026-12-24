@@ -21,8 +21,7 @@ from pathlib import Path
 
 from clickformer import canonicalize_lang
 from clickformer.data.cs_synthesis import (
-    BANTU_LANGS,
-    build_synthetic_cs_manifest,
+    build_any_pair_cs_manifest,
     mine_organic_code_switching,
 )
 from clickformer.data.f0_extract import extract_f0_for_manifest
@@ -149,14 +148,12 @@ def prepare_manifests(
     # Mine organic English-in-Bantu code-switching in training split
     train_recs, cs_hits = mine_organic_code_switching(train_recs)
 
-    # Optional seam-free crossfade synthetic CS strictly from `train` speakers!
+    # Optional seam-free crossfade ANY-PAIR synthetic CS strictly from `train` speakers!
+    # Covers Bantu<->{eng,afr}, Nguni<->Sotho/Venda/Tsonga, afr<->eng, naq<->any, & A->B->A!
     synth_added = 0
     if num_synth_cs > 0:
-        bantu_train = [r for r in train_recs if r.lang in BANTU_LANGS and not r.is_code_switched]
-        germ_train = [r for r in train_recs if r.lang in {"eng", "afr"} and not r.is_code_switched]
-        synth = build_synthetic_cs_manifest(
-            bantu_train,
-            germ_train,
+        synth = build_any_pair_cs_manifest(
+            train_recs,
             out_root / "audio_cs_synth",
             num_samples=num_synth_cs,
             max_duration_sec=min(14.0, max_duration_sec),
