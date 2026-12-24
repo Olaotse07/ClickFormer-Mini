@@ -15,6 +15,7 @@ Implements all verified ONNX engineering guardrails from README Section 4:
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 
@@ -191,6 +192,18 @@ def quantize_matmul_only_int8(
     return int8_path
 
 
+def _onnx_export_compat(
+    module: nn.Module,
+    args: tuple[torch.Tensor, ...],
+    path: Path,
+    **kwargs: object,
+) -> None:
+    """Call `torch.onnx.export` with `dynamo=False` on PyTorch >=2.9 for deterministic `dynamic_axes`."""
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs.setdefault("dynamo", False)
+    torch.onnx.export(module, args, str(path), **kwargs)  # type: ignore[arg-type]
+
+
 def export_clickformer_onnx(
     model: ClickFormerMini,
     output_dir: str | Path,
@@ -211,10 +224,10 @@ def export_clickformer_onnx(
     off_fp32 = out_dir / "encoder_offline.onnx"
     off_dummy = torch.randn(1, 1, offline_sample_len, dtype=torch.float32)
     with torch.no_grad():
-        torch.onnx.export(
+        _onnx_export_compat(
             _OfflineTDTEncoderWrapper(model),
             (off_dummy,),
-            str(off_fp32),
+            off_fp32,
             opset_version=opset,
             do_constant_folding=True,
             input_names=["waveform"],
@@ -257,10 +270,10 @@ def export_clickformer_onnx(
         *(f"next_{n}" for n in STREAM_STATE_NAMES),
     ]
     with torch.no_grad():
-        torch.onnx.export(
+        _onnx_export_compat(
             _StreamingTDTEncoderWrapper(model),
             st_inputs,
-            str(st_fp32),
+            st_fp32,
             opset_version=opset,
             do_constant_folding=True,
             input_names=st_in_names,
@@ -272,10 +285,10 @@ def export_clickformer_onnx(
     h0, c0 = model.heads.predictor.init_state(1, device=torch.device("cpu"))
     tok0 = torch.zeros((1, 1), dtype=torch.long)
     with torch.no_grad():
-        torch.onnx.export(
+        _onnx_export_compat(
             _PredictorStepWrapper(model),
             (tok0, h0, c0),
-            str(pred_path),
+            pred_path,
             opset_version=opset,
             do_constant_folding=True,
             input_names=["token_id", "h", "c"],
@@ -286,10 +299,10 @@ def export_clickformer_onnx(
     enc_j = torch.randn(1, model.config.tdt_joiner_dim, dtype=torch.float32)
     pred_j = torch.randn(1, model.config.tdt_predictor_hidden_dim, dtype=torch.float32)
     with torch.no_grad():
-        torch.onnx.export(
+        _onnx_export_compat(
             _JoinerStepWrapper(model),
             (enc_j, pred_j),
-            str(join_path),
+            join_path,
             opset_version=opset,
             do_constant_folding=True,
             input_names=["enc_proj_t", "pred_out_u"],
@@ -299,10 +312,10 @@ def export_clickformer_onnx(
     # 4. Bonus 1-file auxiliary CTC ONNX (drop-in sherpa-onnx compatible)
     ctc_fp32 = out_dir / "model_aux_ctc.onnx"
     with torch.no_grad():
-        torch.onnx.export(
+        _onnx_export_compat(
             _AuxCTCOfflineWrapper(model),
             (off_dummy,),
-            str(ctc_fp32),
+            ctc_fp32,
             opset_version=opset,
             do_constant_folding=True,
             input_names=["input_values"],

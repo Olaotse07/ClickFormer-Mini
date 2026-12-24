@@ -20,9 +20,9 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# 3. Sync Python 3.11 environment with full audio, Praat F0, dev, and tracking extras
+# 3. Sync Python 3.11 environment with full audio, Praat F0, export, dev, and tracking extras
 echo "[3/5] Syncing virtual environment via uv..."
-uv sync --extra dev --extra audio --extra pitch --extra tracking
+uv sync --extra dev --extra audio --extra pitch --extra export --extra tracking
 
 # 4. Hardware, NVMe disk, and Hugging Face auth check
 echo "[4/5] Verifying GPU, NVMe storage, and Hugging Face auth..."
