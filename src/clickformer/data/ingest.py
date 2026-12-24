@@ -581,11 +581,16 @@ def parse_afrivoice_ndebele_rows(
     split_target: str,
     audio_dir: Path,
     max_hours: float = 0.0,
-    max_duration_sec: float = 15.0,
+    max_duration_sec: float = 25.0,
     norm_cfg: NormalizationConfig | None = None,
     limit: int | None = None,
 ) -> list[ManifestRecord]:
-    """Pure row parser for Northern/Zimbabwean Ndebele (`nde`) Afrivoice V2 Parquet rows."""
+    """Pure row parser for Northern/Zimbabwean Ndebele (`nde`) Afrivoice V2 Parquet rows.
+
+    Note: Digital Umuganda `ndebele_afrivoice` clips are image descriptions spanning 15-30s
+    (median ~18s). Default `max_duration_sec=25.0` retains ~95% of valid clips, which are then
+    CTC forced-aligned into clean `<= 14.5s` segments by `run_phase1_gpu_prep.py --task align-long`.
+    """
     ncfg = norm_cfg or NormalizationConfig()
     cap_sec = max_hours * 3600.0 if max_hours > 0 else float("inf")
     acc_sec = 0.0
@@ -596,6 +601,15 @@ def parse_afrivoice_ndebele_rows(
             break
         if acc_sec >= cap_sec:
             break
+
+        meta_dur = row.get("duration")
+        if meta_dur is not None:
+            try:
+                md = float(meta_dur)
+                if md < 0.5 or md > max_duration_sec:
+                    continue
+            except (TypeError, ValueError):
+                pass
 
         raw_text = str(
             _pick_first(row, ("transcription", "normalized_transcription", "text", "transcript"), "")
@@ -645,7 +659,7 @@ def ingest_afrivoice_ndebele(
     repo_id: str = "Teleagents/zimbabwe-all-speech",
     config_name: str = "ndebele_afrivoice",
     max_train_hours: float = 80.0,
-    max_duration_sec: float = 15.0,
+    max_duration_sec: float = 25.0,
     seed: int = 42,
     norm_cfg: NormalizationConfig | None = None,
 ) -> dict[str, Path]:
@@ -691,6 +705,7 @@ def ingest_swivuriso(
     *,
     dataset_id: str = "dsfsi-anv/za-african-next-voices-compressed",
     langs: Sequence[str] | None = None,
+    prefix: str = "swivuriso",
     max_hours_per_lang: float = 60.0,
     max_duration_sec: float = 15.0,
     seed: int = 42,
@@ -720,7 +735,7 @@ def ingest_swivuriso(
                 ds = load_dataset(dataset_id, iso, split=hf_split, streaming=True)
                 ds = ds.cast_column("audio", Audio(decode=False))
                 if split_target == "train" and max_hours_per_lang > 0:
-                    ds = ds.shuffle(seed=seed, buffer_size=2000)
+                    ds = ds.shuffle(seed=seed, buffer_size=500)
             except Exception as exc:
                 logger.warning("Skipping Swivuriso %s/%s: %s", iso, hf_split, exc)
                 continue
@@ -729,6 +744,14 @@ def ingest_swivuriso(
             for idx, row in enumerate(tqdm(ds, desc=f"Swivuriso {iso}/{hf_split}")):
                 if acc_sec >= cap_sec:
                     break
+                meta_dur = row.get("duration")
+                if meta_dur is not None:
+                    try:
+                        md = float(meta_dur)
+                        if md < 0.5 or md > max_duration_sec:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 raw_text = str(_pick_first(row, ("transcript", "text", "transcription"), ""))
                 norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
                 if not norm_text:
@@ -740,7 +763,10 @@ def ingest_swivuriso(
                 audio_id = str(row.get("audio_id", idx))
                 rec_id = f"swivuriso_{iso}_{hf_split}_{audio_id}"
                 wav_path = audio_dir / "swivuriso" / iso / f"{rec_id}.wav"
-                dur = save_wav_16k(row["audio"], wav_path)
+                try:
+                    dur = save_wav_16k(row["audio"], wav_path)
+                except Exception:
+                    continue
 
                 ok, _ = is_valid_utterance(dur, norm_text, max_duration_sec=max_duration_sec)
                 if not ok:
@@ -768,7 +794,7 @@ def ingest_swivuriso(
                     test_r.append(rec)
 
     verify_zero_speaker_leakage(train_r, dev_r, test_r)
-    return _write_triplet(out_dir, "swivuriso", train_r, dev_r, test_r)
+    return _write_triplet(out_dir, prefix, train_r, dev_r, test_r)
 
 
 def ingest_nchlt_full(
@@ -776,6 +802,7 @@ def ingest_nchlt_full(
     out_dir: Path,
     *,
     langs: Sequence[str] | None = None,
+    prefix: str = "nchlt",
     include_aux: bool = True,
     max_hours_per_lang: float = 40.0,
     max_duration_sec: float = 15.0,
@@ -830,7 +857,10 @@ def ingest_nchlt_full(
                 utt_id = str(row.get("utterance_id", idx))
                 rec_id = f"nchlt_base_{iso}_{split_name}_{raw_spk}_{utt_id}".replace("/", "_")
                 wav_path = audio_dir / "nchlt" / iso / f"{rec_id}.wav"
-                dur = save_wav_16k(row["audio"], wav_path)
+                try:
+                    dur = save_wav_16k(row["audio"], wav_path)
+                except Exception:
+                    continue
 
                 ok, _ = is_valid_utterance(dur, norm_text, max_duration_sec=max_duration_sec)
                 if not ok:
@@ -911,7 +941,7 @@ def ingest_nchlt_full(
     if max_hours_per_lang > 0:
         train_r = cap_hours_per_language(train_r, max_hours_per_lang=max_hours_per_lang, seed=seed)
         verify_zero_speaker_leakage(train_r, dev_r, test_r)
-    return _write_triplet(out_dir, "nchlt", train_r, dev_r, test_r)
+    return _write_triplet(out_dir, prefix, train_r, dev_r, test_r)
 
 
 def parse_lwazi_archive(

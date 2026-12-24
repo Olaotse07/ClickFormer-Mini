@@ -85,6 +85,55 @@ def _infer_ctc_text_and_conf(
     return text, mean_conf, log_probs.cpu().numpy()
 
 
+@torch.no_grad()
+def _infer_ctc_batch_text_and_conf(
+    model,
+    processor,
+    wavs_16k: list[np.ndarray],
+    device: torch.device,
+) -> list[tuple[str, float]]:
+    """Run batched CTC inference returning `(decoded_text, mean_peak_conf)` per utterance."""
+    if not wavs_16k:
+        return []
+    inputs = processor(
+        wavs_16k,
+        sampling_rate=TARGET_SR,
+        return_tensors="pt",
+        padding=True,
+    )
+    input_values = inputs["input_values"].to(device=device, dtype=model.dtype)
+    attn_mask = inputs.get("attention_mask")
+    if attn_mask is not None:
+        attn_mask = attn_mask.to(device=device)
+
+    with torch.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=(device.type == "cuda" and model.dtype == torch.bfloat16),
+    ):
+        logits = (
+            model(input_values, attention_mask=attn_mask).logits.float()
+            if attn_mask is not None
+            else model(input_values).logits.float()
+        )
+
+    raw_lens = torch.tensor([w.shape[0] for w in wavs_16k], dtype=torch.long, device=device)
+    if hasattr(model, "_get_feat_extract_output_lengths"):
+        out_lens = model._get_feat_extract_output_lengths(raw_lens).clamp(min=1, max=logits.shape[1]).tolist()
+    else:
+        out_lens = [max(1, min(logits.shape[1], int(round(w.shape[0] / 320.0)))) for w in wavs_16k]
+
+    probs = F.softmax(logits, dim=-1)
+    peak_probs, pred_ids = probs.max(dim=-1)  # (B, T)
+
+    results: list[tuple[str, float]] = []
+    for i, t_len in enumerate(out_lens):
+        mean_conf = float(peak_probs[i, :t_len].mean().item())
+        text = processor.batch_decode(pred_ids[i : i + 1, :t_len])[0]
+        results.append((text, mean_conf))
+    return results
+
+
 def run_basis_consensus(
     turns_jsonl: Path,
     output_manifest: Path,
@@ -92,6 +141,9 @@ def run_basis_consensus(
     model_a_id: str,
     model_b_id: str,
     device: torch.device,
+    batch_size: int = 32,
+    shard_index: int = 0,
+    num_shards: int = 1,
     limit: int | None = None,
 ) -> dict[str, int]:
     """Transcribe unlabeled Basis conversation turns with 2 teachers & keep consensus turns."""
@@ -102,36 +154,53 @@ def run_basis_consensus(
                 rows.append(json.loads(line))
     if limit is not None:
         rows = rows[:limit]
+    if num_shards > 1:
+        rows = rows[shard_index::num_shards]
 
     if not rows:
         write_manifest([], output_manifest)
         return {"total": 0, "accepted": 0}
 
+    # Sort by duration so padded batches minimize wasted compute!
+    rows.sort(key=lambda r: float(r.get("duration_sec", 0.0)))
+
     model_a, proc_a = _load_hf_ctc_model(model_a_id, device)
     model_b, proc_b = _load_hf_ctc_model(model_b_id, device)
 
     candidates: list[ConsensusCandidate] = []
-    for row in tqdm(rows, desc="Basis 2-teacher consensus"):
-        wav_path = str(row["audio_path"])
-        if not Path(wav_path).exists():
+    bs = max(1, int(batch_size))
+    for start in tqdm(range(0, len(rows), bs), desc=f"Basis 2-teacher consensus (s{shard_index}/{num_shards})"):
+        chunk = rows[start : start + bs]
+        valid_rows: list[dict[str, object]] = []
+        wavs: list[np.ndarray] = []
+        for row in chunk:
+            wav_path = str(row["audio_path"])
+            if not Path(wav_path).exists():
+                continue
+            try:
+                wavs.append(_load_audio_16k(wav_path))
+                valid_rows.append(row)
+            except Exception:
+                continue
+        if not wavs:
             continue
-        wav = _load_audio_16k(wav_path)
-        text_a, conf_a, _ = _infer_ctc_text_and_conf(model_a, proc_a, wav, device)
-        text_b, conf_b, _ = _infer_ctc_text_and_conf(model_b, proc_b, wav, device)
-        candidates.append(
-            ConsensusCandidate(
-                id=str(row["id"]),
-                audio_path=wav_path,
-                lang=str(row["lang"]),
-                speaker_id=str(row["speaker_id"]),
-                dataset="basis_conversation",
-                duration_sec=float(row["duration_sec"]),
-                text_model_a=text_a,
-                text_model_b=text_b,
-                confidence_a=conf_a,
-                confidence_b=conf_b,
+        res_a = _infer_ctc_batch_text_and_conf(model_a, proc_a, wavs, device)
+        res_b = _infer_ctc_batch_text_and_conf(model_b, proc_b, wavs, device)
+        for row, (text_a, conf_a), (text_b, conf_b) in zip(valid_rows, res_a, res_b, strict=True):
+            candidates.append(
+                ConsensusCandidate(
+                    id=str(row["id"]),
+                    audio_path=str(row["audio_path"]),
+                    lang=str(row["lang"]),
+                    speaker_id=str(row["speaker_id"]),
+                    dataset="basis_conversation",
+                    duration_sec=float(row["duration_sec"]),
+                    text_model_a=text_a,
+                    text_model_b=text_b,
+                    confidence_a=conf_a,
+                    confidence_b=conf_b,
+                )
             )
-        )
 
     accepted, stats = filter_consensus_pseudo_labels(candidates)
     write_manifest(accepted, output_manifest)
@@ -186,9 +255,11 @@ def run_align_afrikaans_30s(
     device: torch.device,
     trim_edge_sec: float = 1.5,
     max_segment_sec: float = 14.5,
+    lang_override: str | None = None,
+    dataset_override: str | None = None,
     limit: int | None = None,
 ) -> int:
-    """Force-align 30 s overlapping `afrikaans-30s` chunks & emit clean <=14.5 s segments."""
+    """Force-align long (>15s) chunks (`afrikaans-30s`, `afrivoice_nde`, etc.) into <=14.5s segments."""
     recs = read_manifest(input_manifest)
     if limit is not None:
         recs = recs[:limit]
@@ -200,10 +271,13 @@ def run_align_afrikaans_30s(
     audio_out_dir.mkdir(parents=True, exist_ok=True)
     aligned_recs: list[ManifestRecord] = []
 
-    for rec in tqdm(recs, desc="Aligning afrikaans-30s"):
+    for rec in tqdm(recs, desc=f"Aligning {input_manifest.name}"):
         if not Path(rec.audio_path).exists():
             continue
         wav = _load_audio_16k(rec.audio_path)
+        if trim_edge_sec == 0.0 and float(wav.shape[0]) / float(TARGET_SR) <= max_segment_sec:
+            aligned_recs.append(rec)
+            continue
         _, _, log_probs = _infer_ctc_text_and_conf(model, processor, wav, device)
         words, word_spans = _words_to_frame_spans(rec.text, tokenizer, log_probs, blank_id=blank_id)
         if not words:
@@ -228,9 +302,9 @@ def run_align_afrikaans_30s(
                     audio_path=str(out_wav),
                     text=seg_text,
                     raw_text=seg_text,
-                    lang="afr",
+                    lang=lang_override or rec.lang,
                     speaker_id=rec.speaker_id,
-                    dataset="afrikaans_30s",
+                    dataset=dataset_override or rec.dataset,
                     split=rec.split,
                     duration_sec=round(dur, 4),
                     sample_rate=TARGET_SR,
@@ -245,12 +319,17 @@ def run_align_afrikaans_30s(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Phase 1 GPU consensus & CTC forced-alignment driver.")
-    parser.add_argument("--task", choices=["basis-consensus", "align-afr30s"], required=True)
-    parser.add_argument("--input", type=Path, required=True, help="Input JSONL (turns or raw afr30s manifest).")
+    parser.add_argument("--task", choices=["basis-consensus", "align-afr30s", "align-long"], required=True)
+    parser.add_argument("--input", type=Path, required=True, help="Input JSONL (turns or raw long-audio manifest).")
     parser.add_argument("--output-manifest", type=Path, required=True)
     parser.add_argument("--audio-out-dir", type=Path, default=Path("data/audio/afrikaans_30s_aligned"))
     parser.add_argument("--model-a", default="Olaotse07/click-asr-omni-300m")
     parser.add_argument("--model-b", default="hf-audio/omniasr-ctc-300m-v2")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--trim-edge-sec", type=float, default=None)
+    parser.add_argument("--max-segment-sec", type=float, default=14.5)
     parser.add_argument("--limit", type=int, default=None)
     return parser.parse_args()
 
@@ -265,15 +344,21 @@ def main() -> None:
             model_a_id=args.model_a,
             model_b_id=args.model_b,
             device=device,
+            batch_size=args.batch_size,
+            shard_index=args.shard_index,
+            num_shards=args.num_shards,
             limit=args.limit,
         )
     else:
+        trim = args.trim_edge_sec if args.trim_edge_sec is not None else (1.5 if args.task == "align-afr30s" else 0.0)
         run_align_afrikaans_30s(
             args.input,
             args.audio_out_dir,
             args.output_manifest,
             model_id=args.model_a,
             device=device,
+            trim_edge_sec=trim,
+            max_segment_sec=args.max_segment_sec,
             limit=args.limit,
         )
 

@@ -93,6 +93,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-hours-afr30s", type=float, default=40.0)
     parser.add_argument("--max-hours-librispeech", type=float, default=15.0)
     parser.add_argument("--max-hours-basis-conv", type=float, default=40.0)
+    parser.add_argument("--max-duration-afrivoice", type=float, default=25.0)
+    parser.add_argument("--langs", nargs="*", default=None, help="Optional language subset for swivuriso/nchlt.")
+    parser.add_argument("--prefix", type=str, default=None, help="Optional manifest prefix for parallel sharding.")
     parser.add_argument("--no-nchlt-aux", action="store_true", help="Skip NCHLT Aux supplement.")
     parser.add_argument("--no-cv-sa-english", action="store_true", help="Skip Common Voice SA English scan.")
     parser.add_argument("--force", action="store_true", help="Re-ingest even if manifest already exists.")
@@ -131,8 +134,11 @@ def main() -> None:
     logger.info("Selected %d datasets: %s", len(selected), ", ".join(selected))
 
     for key in selected:
-        if not args.force and _already_done(key, args.out_dir, args.aug_dir):
+        if not args.force and not args.prefix and _already_done(key, args.out_dir, args.aug_dir):
             logger.info("=== Skipping [%s] (already ingested on disk!) ===", key)
+            continue
+        if not args.force and args.prefix and (args.out_dir / f"{args.prefix}_train.jsonl").exists() and (args.out_dir / f"{args.prefix}_train.jsonl").stat().st_size > 0:
+            logger.info("=== Skipping [%s] prefix=%s (already ingested on disk!) ===", key, args.prefix)
             continue
         logger.info("=== Ingesting [%s] ===", key)
         try:
@@ -154,16 +160,27 @@ def main() -> None:
                 )
             elif key == "afrivoice_nde":
                 ingest_afrivoice_ndebele(
-                    args.audio_dir, args.out_dir, max_train_hours=args.max_hours_afrivoice, seed=args.seed
+                    args.audio_dir,
+                    args.out_dir,
+                    max_train_hours=args.max_hours_afrivoice,
+                    max_duration_sec=args.max_duration_afrivoice,
+                    seed=args.seed,
                 )
             elif key == "swivuriso":
                 ingest_swivuriso(
-                    args.audio_dir, args.out_dir, max_hours_per_lang=args.max_hours_swivuriso, seed=args.seed
+                    args.audio_dir,
+                    args.out_dir,
+                    langs=args.langs,
+                    prefix=args.prefix or "swivuriso",
+                    max_hours_per_lang=args.max_hours_swivuriso,
+                    seed=args.seed,
                 )
             elif key == "nchlt":
                 ingest_nchlt_full(
                     args.audio_dir,
                     args.out_dir,
+                    langs=args.langs,
+                    prefix=args.prefix or "nchlt",
                     include_aux=not args.no_nchlt_aux,
                     max_hours_per_lang=args.max_hours_nchlt,
                     seed=args.seed,
