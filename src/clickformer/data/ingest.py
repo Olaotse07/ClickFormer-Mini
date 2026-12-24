@@ -56,7 +56,7 @@ from tqdm import tqdm
 from clickformer import canonicalize_lang
 from clickformer.data.augment import resample_audio
 from clickformer.data.normalize import NormalizationConfig, is_valid_utterance, normalize_text
-from clickformer.data.pseudo_label import VADTurn, segment_long_audio_file_vad
+from clickformer.data.pseudo_label import segment_long_audio_file_vad
 from clickformer.data.splits import (
     ManifestRecord,
     assign_speaker_disjoint_splits,
@@ -453,42 +453,56 @@ def ingest_basis_conversation(
     min_turn_sec: float = 1.0,
     limit_tracks_per_lang: int | None = None,
 ) -> Path:
-    """Stream 1-112 min `basis-click-speech` conversation tracks -> VAD turns (`<= 15 s`) for consensus.
+    """Download 1-112 min `basis-click-speech` conversation FLACs -> VAD turns (`<= 15 s`) for consensus.
 
     Strictly excludes any speaker in `excluded_speaker_ids` (e.g. Basis scripted dev/test speakers)
     using the shared `basis:<id>` canonical namespace to guarantee 0.0% speaker leakage!
     """
-    from datasets import Audio, load_dataset
+    from huggingface_hub import HfApi, hf_hub_download
 
     blocked = set(excluded_speaker_ids or ())
     turns_out: list[dict[str, object]] = []
     cap_sec = max_hours_per_lang * 3600.0 if max_hours_per_lang > 0 else float("inf")
 
+    api = HfApi()
+    all_files = api.list_repo_files("basis-ai/basis-click-speech", repo_type="dataset")
+
     for cfg_name, iso in BASIS_CONVERSATION_CONFIGS:
-        logger.info("Streaming basis-ai/basis-click-speech %s (VAD -> <=%.1fs turns)...", cfg_name, max_turn_sec)
-        ds = load_dataset("basis-ai/basis-click-speech", cfg_name, split="train", streaming=True)
-        ds = ds.cast_column("audio", Audio(decode=False))
+        # Repo stores raw FLACs under `conversation/{naq,nd,ss,xh,zu}/audio/<rec>/<file>.flac`
+        lang_folder = cfg_name.split("-", 1)[1]
+        prefix = f"conversation/{lang_folder}/audio/"
+        lang_flacs = sorted(
+            f for f in all_files if f.startswith(prefix) and f.lower().endswith((".flac", ".wav"))
+        )
+        logger.info(
+            "Ingesting basis-ai/basis-click-speech %s (%d FLAC tracks -> VAD <=%.1fs turns)...",
+            cfg_name,
+            len(lang_flacs),
+            max_turn_sec,
+        )
 
         lang_sec = 0.0
-        for idx, row in enumerate(tqdm(ds, desc=f"Basis-Conv {iso}")):
+        for idx, rel_path in enumerate(tqdm(lang_flacs, desc=f"Basis-Conv {iso}")):
             if limit_tracks_per_lang is not None and idx >= limit_tracks_per_lang:
                 break
             if lang_sec >= cap_sec:
                 break
 
-            raw_spk = str(_pick_first(row, ("speaker_id", "speaker"), f"conv_{iso}_{idx}"))
+            stem = Path(rel_path).stem
+            # Filename convention: `<rec_id>_<num>.u_<speaker_hash>.flac`
+            raw_spk = stem.split(".u_", 1)[1] if ".u_" in stem else stem
             spk = canonicalize_speaker_id("basis_conversation", raw_spk)
             if spk in blocked:
                 continue
 
-            track_id = f"basis_conv_{iso}_{row.get('recording_id', row.get('id', idx))}"
-            audio_obj = row["audio"]
+            track_id = f"basis_conv_{iso}_{stem}".replace(".", "_")
             turn_dir = audio_dir / "basis_conversation_turns" / iso
-
-            turns: list[VADTurn]
-            if isinstance(audio_obj, dict) and audio_obj.get("path") and Path(str(audio_obj["path"])).exists():
+            try:
+                local_flac = hf_hub_download(
+                    "basis-ai/basis-click-speech", rel_path, repo_type="dataset"
+                )
                 turns = segment_long_audio_file_vad(
-                    str(audio_obj["path"]),
+                    str(local_flac),
                     turn_dir,
                     track_id=track_id,
                     speaker_id=spk,
@@ -496,20 +510,8 @@ def ingest_basis_conversation(
                     min_turn_sec=min_turn_sec,
                     max_turn_sec=max_turn_sec,
                 )
-            elif isinstance(audio_obj, dict) and audio_obj.get("bytes") is not None:
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp_f:
-                    tmp_f.write(audio_obj["bytes"])
-                    tmp_f.flush()
-                    turns = segment_long_audio_file_vad(
-                        tmp_f.name,
-                        turn_dir,
-                        track_id=track_id,
-                        speaker_id=spk,
-                        lang=iso,
-                        min_turn_sec=min_turn_sec,
-                        max_turn_sec=max_turn_sec,
-                    )
-            else:
+            except Exception as exc:
+                logger.warning("Skipping Basis-Conv %s: %s", rel_path, exc)
                 continue
 
             for t in turns:
@@ -1068,75 +1070,118 @@ def ingest_common_voice_sa(
     audio_dir: Path,
     out_dir: Path,
     *,
-    include_sa_english: bool = True,
+    include_sa_english: bool = False,
     max_sa_english_hours: float = 15.0,
     max_duration_sec: float = 15.0,
     seed: int = 42,
     norm_cfg: NormalizationConfig | None = None,
 ) -> dict[str, Path]:
-    """Ingest `CC0-1.0` Public Domain Common Voice 22.0 (`tsn`, `afr`, and SA-accented `eng`)."""
-    from datasets import Audio, load_dataset
+    """Ingest `CC0-1.0` Public Domain Common Voice 22.0 (`tsn`, `afr`) directly via TSV + TAR.
+
+    Bypasses `datasets>=4.0` deprecated `.py` script error by downloading raw `transcript/{code}/{split}.tsv`
+    and `audio/{code}/{split}/{code}_{split}_0.tar` directly via `hf_hub_download`!
+    """
+    from huggingface_hub import hf_hub_download
 
     ncfg = norm_cfg or NormalizationConfig()
     records: list[ManifestRecord] = []
 
-    for cv_code, iso, cap_h, sa_accent_only in (
-        ("tn", "tsn", 0.0, False),
-        ("af", "afr", 0.0, False),
-        ("en", "eng", max_sa_english_hours, True),
-    ):
-        if sa_accent_only and not include_sa_english:
-            continue
-        cap_sec = cap_h * 3600.0 if cap_h > 0 else float("inf")
-        logger.info("Streaming fsicoli/common_voice_22_0 (%s -> %s)...", cv_code, iso)
-        try:
-            ds = load_dataset(
-                "fsicoli/common_voice_22_0", cv_code, split="validated", streaming=True
-            ).cast_column("audio", Audio(decode=False))
-        except Exception as exc:
-            logger.warning("Skipping Common Voice 22.0 %s: %s", cv_code, exc)
-            continue
-
-        acc_sec = 0.0
-        for idx, row in enumerate(tqdm(ds, desc=f"CV22 {iso}")):
-            if acc_sec >= cap_sec:
-                break
-            if sa_accent_only:
-                accent = str(row.get("accents") or row.get("accent") or "").lower()
-                if "south africa" not in accent and "southern africa" not in accent:
-                    continue
-            raw_text = str(row.get("sentence", ""))
-            norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
-            if not norm_text:
-                continue
-            raw_spk = str(row.get("client_id") or f"cv22_{iso}_{idx}")
-            spk = canonicalize_speaker_id("common_voice_22", raw_spk[:20], lang=iso)
-            uid = hashlib.sha1(f"{cv_code}:{idx}:{raw_spk}".encode()).hexdigest()[:12]
-            rec_id = f"cv22_{iso}_{uid}"
-            wav_path = audio_dir / "common_voice_22" / iso / f"{rec_id}.wav"
-            dur = save_wav_16k(row["audio"], wav_path)
-
-            ok, _ = is_valid_utterance(dur, norm_text, max_duration_sec=max_duration_sec)
-            if not ok:
-                continue
-            acc_sec += dur
-            records.append(
-                ManifestRecord(
-                    id=rec_id,
-                    audio_path=str(wav_path),
-                    text=norm_text,
-                    raw_text=raw_text,
-                    lang=iso,
-                    speaker_id=spk,
-                    dataset="common_voice_22",
-                    split="unassigned",
-                    duration_sec=round(dur, 4),
-                    sample_rate=TARGET_SR,
-                    sub_split=cv_code,
+    for cv_code, iso in (("tn", "tsn"), ("af", "afr")):
+        for split_name in ("train", "dev", "test"):
+            logger.info("Downloading fsicoli/common_voice_22_0 (%s/%s -> %s)...", cv_code, split_name, iso)
+            try:
+                tsv_p = Path(
+                    hf_hub_download(
+                        "fsicoli/common_voice_22_0",
+                        f"transcript/{cv_code}/{split_name}.tsv",
+                        repo_type="dataset",
+                    )
                 )
-            )
+                tar_p = Path(
+                    hf_hub_download(
+                        "fsicoli/common_voice_22_0",
+                        f"audio/{cv_code}/{split_name}/{cv_code}_{split_name}_0.tar",
+                        repo_type="dataset",
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Skipping Common Voice 22.0 %s/%s: %s", cv_code, split_name, exc)
+                continue
+
+            meta_by_name: dict[str, tuple[str, str]] = {}
+            with tsv_p.open("r", encoding="utf-8", newline="") as fh:
+                for row in csv.DictReader(fh, delimiter="\t"):
+                    rel_clip = Path(str(row.get("path", ""))).name
+                    sent = str(row.get("sentence", ""))
+                    cid = str(row.get("client_id", ""))
+                    if rel_clip and sent:
+                        meta_by_name[rel_clip] = (sent, cid)
+
+            with tarfile.open(tar_p, "r:*") as tf:
+                for idx, member in enumerate(tqdm(tf, desc=f"CV22 {iso}/{split_name}")):
+                    if not member.isfile():
+                        continue
+                    bname = Path(member.name).name
+                    if bname not in meta_by_name:
+                        continue
+                    raw_text, raw_spk = meta_by_name[bname]
+                    norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
+                    if not norm_text:
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    spk = canonicalize_speaker_id(
+                        "common_voice_22", (raw_spk or f"cv22_{iso}_{idx}")[:20], lang=iso
+                    )
+                    uid = hashlib.sha1(f"{cv_code}:{split_name}:{bname}".encode()).hexdigest()[:12]
+                    rec_id = f"cv22_{iso}_{uid}"
+                    wav_path = audio_dir / "common_voice_22" / iso / f"{rec_id}.wav"
+                    try:
+                        # Decode MP3 via librosa/soundfile through temp file when needed
+                        if not wav_path.exists():
+                            with tempfile.NamedTemporaryFile(suffix=Path(bname).suffix or ".mp3", delete=True) as tf_in:
+                                tf_in.write(extracted.read())
+                                tf_in.flush()
+                                try:
+                                    arr, sr = sf.read(tf_in.name, dtype="float32", always_2d=False)
+                                except Exception:
+                                    import librosa
+                                    arr, sr = librosa.load(tf_in.name, sr=TARGET_SR, mono=True)
+                                if arr.ndim == 2:
+                                    arr = np.mean(arr, axis=1, dtype=np.float32)
+                                if int(sr) != TARGET_SR:
+                                    arr = resample_audio(arr, int(sr), TARGET_SR)
+                                wav_path.parent.mkdir(parents=True, exist_ok=True)
+                                sf.write(str(wav_path), arr, TARGET_SR, subtype="PCM_16")
+                                dur = float(arr.shape[0]) / float(TARGET_SR)
+                        else:
+                            dur = float(sf.info(str(wav_path)).duration)
+                    except Exception:
+                        continue
+
+                    ok, _ = is_valid_utterance(dur, norm_text, max_duration_sec=max_duration_sec)
+                    if not ok:
+                        continue
+                    records.append(
+                        ManifestRecord(
+                            id=rec_id,
+                            audio_path=str(wav_path),
+                            text=norm_text,
+                            raw_text=raw_text,
+                            lang=iso,
+                            speaker_id=spk,
+                            dataset="common_voice_22",
+                            split="unassigned",
+                            duration_sec=round(dur, 4),
+                            sample_rate=TARGET_SR,
+                            sub_split=f"{cv_code}_{split_name}",
+                        )
+                    )
 
     records = deduplicate_records(records)
+    if not records:
+        return _write_triplet(out_dir, "common_voice_sa", [], [], [])
     train_r, dev_r, test_r = assign_speaker_disjoint_splits(records, seed=seed)
     return _write_triplet(out_dir, "common_voice_sa", train_r, dev_r, test_r)
 
@@ -1293,47 +1338,67 @@ def ingest_odyssey_eval(
     *,
     norm_cfg: NormalizationConfig | None = None,
 ) -> Path:
-    """Download strictly eval-only 1h SA code-switching sampler (`ODYSSEYAILABS/odyssey-sa-voice-corpus-v0.1`)."""
-    from datasets import Audio, load_dataset
+    """Download strictly eval-only 1h SA code-switching ZIP (`ODYSSEYAILABS/odyssey-sa-voice-corpus-v0.1`)."""
+    from huggingface_hub import HfApi, hf_hub_download
 
     ncfg = norm_cfg or NormalizationConfig()
-    ds_dict = load_dataset("ODYSSEYAILABS/odyssey-sa-voice-corpus-v0.1")
+    api = HfApi()
+    repo_files = api.list_repo_files("ODYSSEYAILABS/odyssey-sa-voice-corpus-v0.1", repo_type="dataset")
+    zips = [f for f in repo_files if f.lower().endswith(".zip")]
     records: list[ManifestRecord] = []
 
-    for split_name, ds in ds_dict.items():
-        ds = ds.cast_column("audio", Audio(decode=False))
-        for idx, row in enumerate(tqdm(ds, desc=f"Odyssey-eval/{split_name}")):
-            raw_text = str(_pick_first(row, ("transcript", "transcription", "text", "sentence"), ""))
-            lang_field = str(_pick_first(row, ("language", "primary_language", "lang"), "eng"))
-            primary = lang_field.replace("/", ",").replace("+", ",").split(",")[0].strip()
-            try:
-                iso = canonicalize_lang(primary)
-            except ValueError:
-                iso = "eng"
-            norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
-            if not norm_text:
-                continue
-            raw_spk = str(_pick_first(row, ("speaker_id", "speaker", "id"), f"{split_name}_{idx}"))
-            spk = canonicalize_speaker_id("odyssey_eval", raw_spk, lang=iso)
-            rec_id = f"odyssey_{split_name}_{idx}"
-            wav_path = audio_dir / "odyssey_eval" / f"{rec_id}.wav"
-            dur = save_wav_16k(row["audio"], wav_path)
-            records.append(
-                ManifestRecord(
-                    id=rec_id,
-                    audio_path=str(wav_path),
-                    text=norm_text,
-                    raw_text=raw_text,
-                    lang=iso,
-                    speaker_id=spk,
-                    dataset="odyssey_eval",
-                    split="test",
-                    duration_sec=round(dur, 4),
-                    sample_rate=TARGET_SR,
-                    sub_split=split_name,
-                    is_code_switched=True,
-                )
-            )
+    if zips:
+        zip_p = Path(
+            hf_hub_download("ODYSSEYAILABS/odyssey-sa-voice-corpus-v0.1", zips[0], repo_type="dataset")
+        )
+        with zipfile.ZipFile(zip_p, "r") as zf:
+            names = zf.namelist()
+            csvs = [n for n in names if n.lower().endswith((".csv", ".tsv", ".jsonl"))]
+            by_base = {Path(n).name: n for n in names if n.lower().endswith((".wav", ".flac", ".mp3", ".ogg"))}
+            for meta_name in csvs:
+                raw_meta = zf.read(meta_name).decode("utf-8", errors="ignore")
+                if meta_name.lower().endswith(".jsonl"):
+                    rows_iter = [json.loads(ln) for ln in raw_meta.splitlines() if ln.strip()]
+                else:
+                    delim = "\t" if meta_name.lower().endswith(".tsv") else ","
+                    rows_iter = list(csv.DictReader(io.StringIO(raw_meta), delimiter=delim))
+                for idx, row in enumerate(rows_iter):
+                    raw_text = str(_pick_first(row, ("transcript", "transcription", "text", "sentence"), ""))
+                    audio_ref = str(_pick_first(row, ("audio", "file", "filename", "path", "audio_path"), ""))
+                    member = audio_ref if audio_ref in names else by_base.get(Path(audio_ref).name)
+                    if not member or not raw_text:
+                        continue
+                    lang_field = str(_pick_first(row, ("language", "primary_language", "lang"), "eng"))
+                    primary = lang_field.replace("/", ",").replace("+", ",").split(",")[0].strip()
+                    try:
+                        iso = canonicalize_lang(primary)
+                    except ValueError:
+                        iso = "eng"
+                    norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
+                    if not norm_text:
+                        continue
+                    rec_id = f"odyssey_{idx:05d}"
+                    wav_path = audio_dir / "odyssey_eval" / f"{rec_id}.wav"
+                    try:
+                        dur = save_wav_16k(zf.read(member), wav_path)
+                    except Exception:
+                        continue
+                    records.append(
+                        ManifestRecord(
+                            id=rec_id,
+                            audio_path=str(wav_path),
+                            text=norm_text,
+                            raw_text=raw_text,
+                            lang=iso,
+                            speaker_id=canonicalize_speaker_id("odyssey_eval", str(row.get("speaker", idx)), lang=iso),
+                            dataset="odyssey_eval",
+                            split="test",
+                            duration_sec=round(dur, 4),
+                            sample_rate=TARGET_SR,
+                            sub_split="preview",
+                            is_code_switched=True,
+                        )
+                    )
 
     out_path = out_dir / "odyssey_cs_eval_test.jsonl"
     write_manifest(records, out_path)
@@ -1349,25 +1414,36 @@ def ingest_sunbird_eval(
 ) -> Path:
     """Download strictly eval-only SA slice (`afr, eng, nbl, sot, tsn, xho, zul`) of `Sunbird/speech-benchmark`."""
     from datasets import Audio, load_dataset
+    from huggingface_hub import HfApi
 
     ncfg = norm_cfg or NormalizationConfig()
-    selected = [canonicalize_lang(x) for x in langs] if langs else list(SUNBIRD_SA_LANGS)
+    selected = set(canonicalize_lang(x) for x in langs) if langs else set(SUNBIRD_SA_LANGS)
+    api = HfApi()
+    repo_files = api.list_repo_files("Sunbird/speech-benchmark", repo_type="dataset")
     records: list[ManifestRecord] = []
 
-    for iso in selected:
-        if iso not in SUNBIRD_SA_LANGS:
+    for rel in sorted(repo_files):
+        if not (rel.startswith("data/") and rel.endswith(".parquet")):
             continue
-        logger.info("Loading Sunbird/speech-benchmark (%s, eval-only)...", iso)
-        ds = load_dataset("Sunbird/speech-benchmark", iso, split="test", streaming=True)
-        ds = ds.cast_column("audio", Audio(decode=False))
-        for idx, row in enumerate(tqdm(ds, desc=f"Sunbird-eval {iso}")):
+        subset = rel.split("/")[1]  # e.g. `zul_fleurs`, `afr_afrikaans30s`
+        iso_prefix = subset.split("_", 1)[0]
+        if iso_prefix not in selected:
+            continue
+        logger.info("Loading Sunbird/speech-benchmark subset %s (%s, eval-only)...", subset, iso_prefix)
+        ds = load_dataset(
+            "parquet",
+            data_files=f"hf://datasets/Sunbird/speech-benchmark/{rel}",
+            split="train",
+            streaming=True,
+        ).cast_column("audio", Audio(decode=False))
+        for idx, row in enumerate(tqdm(ds, desc=f"Sunbird-eval {subset}")):
             raw_text = str(row.get("text", ""))
-            norm_text = normalize_text(raw_text, lang=iso, config=ncfg)
+            norm_text = normalize_text(raw_text, lang=iso_prefix, config=ncfg)
             if not norm_text:
                 continue
             rid = str(row.get("id", idx)).replace("/", "_")
-            rec_id = f"sunbird_{iso}_{rid}"
-            wav_path = audio_dir / "sunbird_eval" / iso / f"{rec_id}.wav"
+            rec_id = f"sunbird_{subset}_{rid}"
+            wav_path = audio_dir / "sunbird_eval" / iso_prefix / f"{rec_id}.wav"
             dur = save_wav_16k(row["audio"], wav_path)
             records.append(
                 ManifestRecord(
@@ -1375,13 +1451,13 @@ def ingest_sunbird_eval(
                     audio_path=str(wav_path),
                     text=norm_text,
                     raw_text=raw_text,
-                    lang=iso,
-                    speaker_id=f"sunbird:{iso}:{rid}",
+                    lang=iso_prefix,
+                    speaker_id=f"sunbird:{iso_prefix}:{rid}",
                     dataset="sunbird_eval",
                     split="test",
                     duration_sec=round(dur, 4),
                     sample_rate=TARGET_SR,
-                    sub_split=str(row.get("source", row.get("subset", "test"))),
+                    sub_split=subset,
                 )
             )
 

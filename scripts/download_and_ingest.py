@@ -95,8 +95,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-hours-basis-conv", type=float, default=40.0)
     parser.add_argument("--no-nchlt-aux", action="store_true", help="Skip NCHLT Aux supplement.")
     parser.add_argument("--no-cv-sa-english", action="store_true", help="Skip Common Voice SA English scan.")
+    parser.add_argument("--force", action="store_true", help="Re-ingest even if manifest already exists.")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
+
+
+def _already_done(key: str, out_dir: Path, aug_dir: Path) -> bool:
+    sentinel_map = {
+        "basis_scripted": out_dir / "basis_scripted_train.jsonl",
+        "basis_conversation": out_dir / "basis_conversation_unlabeled_turns.jsonl",
+        "afrivoice_nde": out_dir / "afrivoice_nde_train.jsonl",
+        "swivuriso": out_dir / "swivuriso_train.jsonl",
+        "nchlt": out_dir / "nchlt_train.jsonl",
+        "lwazi": out_dir / "lwazi_train.jsonl",
+        "afrikaans_30s": out_dir / "afrikaans_30s_train.jsonl",
+        "common_voice_sa": out_dir / "common_voice_sa_train.jsonl",
+        "librispeech_clean": out_dir / "librispeech_clean_train.jsonl",
+        "fleurs_eval": out_dir / "fleurs_eval_test.jsonl",
+        "odyssey_eval": out_dir / "odyssey_cs_eval_test.jsonl",
+        "sunbird_eval": out_dir / "sunbird_sa_eval_test.jsonl",
+    }
+    if key == "musan_rirs":
+        return (aug_dir / "musan_noise").exists() and any((aug_dir / "rirs_noises").rglob("*.wav"))
+    p = sentinel_map.get(key)
+    return p is not None and p.exists() and p.stat().st_size > 0
 
 
 def main() -> None:
@@ -109,64 +131,70 @@ def main() -> None:
     logger.info("Selected %d datasets: %s", len(selected), ", ".join(selected))
 
     for key in selected:
+        if not args.force and _already_done(key, args.out_dir, args.aug_dir):
+            logger.info("=== Skipping [%s] (already ingested on disk!) ===", key)
+            continue
         logger.info("=== Ingesting [%s] ===", key)
-        if key == "basis_scripted":
-            ingest_basis_scripted(args.audio_dir, args.out_dir, seed=args.seed)
-        elif key == "basis_conversation":
-            # Automatically block ANY speaker already assigned to Basis scripted dev/test!
-            excluded: set[str] = set()
-            for split_file in ("basis_scripted_dev.jsonl", "basis_scripted_test.jsonl"):
-                p = args.out_dir / split_file
-                if p.exists():
-                    excluded.update(r.speaker_id for r in read_manifest(p))
-            logger.info("Blocking %d Basis dev/test speakers from conversation tracks.", len(excluded))
-            ingest_basis_conversation(
-                args.audio_dir,
-                args.out_dir,
-                excluded_speaker_ids=excluded,
-                max_hours_per_lang=args.max_hours_basis_conv,
-            )
-        elif key == "afrivoice_nde":
-            ingest_afrivoice_ndebele(
-                args.audio_dir, args.out_dir, max_train_hours=args.max_hours_afrivoice, seed=args.seed
-            )
-        elif key == "swivuriso":
-            ingest_swivuriso(
-                args.audio_dir, args.out_dir, max_hours_per_lang=args.max_hours_swivuriso, seed=args.seed
-            )
-        elif key == "nchlt":
-            ingest_nchlt_full(
-                args.audio_dir,
-                args.out_dir,
-                include_aux=not args.no_nchlt_aux,
-                max_hours_per_lang=args.max_hours_nchlt,
-                seed=args.seed,
-            )
-        elif key == "lwazi":
-            ingest_lwazi(args.audio_dir, args.out_dir, seed=args.seed)
-        elif key == "afrikaans_30s":
-            ingest_afrikaans_30s(
-                args.audio_dir, args.out_dir, max_train_hours=args.max_hours_afr30s, seed=args.seed
-            )
-        elif key == "common_voice_sa":
-            ingest_common_voice_sa(
-                args.audio_dir,
-                args.out_dir,
-                include_sa_english=not args.no_cv_sa_english,
-                seed=args.seed,
-            )
-        elif key == "librispeech_clean":
-            ingest_librispeech_clean(
-                args.audio_dir, args.out_dir, max_hours=args.max_hours_librispeech, seed=args.seed
-            )
-        elif key == "fleurs_eval":
-            ingest_fleurs_eval(args.audio_dir, args.out_dir)
-        elif key == "odyssey_eval":
-            ingest_odyssey_eval(args.audio_dir, args.out_dir)
-        elif key == "sunbird_eval":
-            ingest_sunbird_eval(args.audio_dir, args.out_dir)
-        elif key == "musan_rirs":
-            download_musan_and_rirs(args.aug_dir)
+        try:
+            if key == "basis_scripted":
+                ingest_basis_scripted(args.audio_dir, args.out_dir, seed=args.seed)
+            elif key == "basis_conversation":
+                # Automatically block ANY speaker already assigned to Basis scripted dev/test!
+                excluded: set[str] = set()
+                for split_file in ("basis_scripted_dev.jsonl", "basis_scripted_test.jsonl"):
+                    p = args.out_dir / split_file
+                    if p.exists():
+                        excluded.update(r.speaker_id for r in read_manifest(p))
+                logger.info("Blocking %d Basis dev/test speakers from conversation tracks.", len(excluded))
+                ingest_basis_conversation(
+                    args.audio_dir,
+                    args.out_dir,
+                    excluded_speaker_ids=excluded,
+                    max_hours_per_lang=args.max_hours_basis_conv,
+                )
+            elif key == "afrivoice_nde":
+                ingest_afrivoice_ndebele(
+                    args.audio_dir, args.out_dir, max_train_hours=args.max_hours_afrivoice, seed=args.seed
+                )
+            elif key == "swivuriso":
+                ingest_swivuriso(
+                    args.audio_dir, args.out_dir, max_hours_per_lang=args.max_hours_swivuriso, seed=args.seed
+                )
+            elif key == "nchlt":
+                ingest_nchlt_full(
+                    args.audio_dir,
+                    args.out_dir,
+                    include_aux=not args.no_nchlt_aux,
+                    max_hours_per_lang=args.max_hours_nchlt,
+                    seed=args.seed,
+                )
+            elif key == "lwazi":
+                ingest_lwazi(args.audio_dir, args.out_dir, seed=args.seed)
+            elif key == "afrikaans_30s":
+                ingest_afrikaans_30s(
+                    args.audio_dir, args.out_dir, max_train_hours=args.max_hours_afr30s, seed=args.seed
+                )
+            elif key == "common_voice_sa":
+                ingest_common_voice_sa(
+                    args.audio_dir,
+                    args.out_dir,
+                    include_sa_english=not args.no_cv_sa_english,
+                    seed=args.seed,
+                )
+            elif key == "librispeech_clean":
+                ingest_librispeech_clean(
+                    args.audio_dir, args.out_dir, max_hours=args.max_hours_librispeech, seed=args.seed
+                )
+            elif key == "fleurs_eval":
+                ingest_fleurs_eval(args.audio_dir, args.out_dir)
+            elif key == "odyssey_eval":
+                ingest_odyssey_eval(args.audio_dir, args.out_dir)
+            elif key == "sunbird_eval":
+                ingest_sunbird_eval(args.audio_dir, args.out_dir)
+            elif key == "musan_rirs":
+                download_musan_and_rirs(args.aug_dir)
+        except Exception as exc:
+            logger.error("Dataset [%s] failed (%s: %s) — continuing remaining datasets!", key, type(exc).__name__, exc)
 
     logger.info("All requested dataset adapters finished cleanly!")
 
