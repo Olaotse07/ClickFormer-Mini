@@ -43,11 +43,11 @@ loss:
   w_tdt: 1.0
   w_ctc: 0.3
   w_inter_ctc: 0.15  # Zero-param Shared InterCTC regularizer at Layer 12 (faster 35k convergence)
-  w_f0: 0.15
-  lambda_reg: 0.05
-  lambda_bal: 0.01
-  lambda_mcr: 0.25   # In-Place Mode-Consistency Regularization (offline stop_grad -> streaming)
-  lambda_lal: 0.05   # SWITCH-CORE: 50 Hz 13-language Frame-LAL supervision (drives live ST-ILMD)
+  w_f0: 1.0          # Scaled to ~2-3% of utterance-summed TDT NLL
+  lambda_reg: 0.5    # Scaled to ~1-2% of utterance-summed TDT NLL (50 Hz Soft-MoE regime CE)
+  lambda_bal: 0.1    # Soft-MoE load balancing
+  lambda_mcr: 2.5    # In-Place Mode-Consistency Regularization (~5% of TDT NLL -> tight streaming parity!)
+  lambda_lal: 0.5    # SWITCH-CORE: 50 Hz 13-language Frame-LAL supervision (drives live ST-ILMD)
   fastemit_lambda: 0.004  # Streaming emission-delay control (shaves ~150-300 ms live delay, 0 cost)
 
 training:
