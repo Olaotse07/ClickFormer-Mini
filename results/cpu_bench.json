@@ -1,0 +1,48 @@
+{
+  "offline": {
+    "mode": "offline",
+    "encoder_path": "artifacts/onnx/encoder_offline.int8.onnx",
+    "bundle_size_mb": 343.53,
+    "num_threads": 4,
+    "disable_prepacking": false,
+    "cpu_platform": "x86_64",
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "peak_rss_mb": 1467.21,
+    "rss_delta_mb": 811.28,
+    "benchmarks": {
+      "5s": {
+        "mean_ms": 214.4,
+        "p50_ms": 211.83,
+        "p95_ms": 226.36,
+        "p50_rtf": 0.0424,
+        "p50_rtfx": 23.6
+      },
+      "15s": {
+        "mean_ms": 676.55,
+        "p50_ms": 654.77,
+        "p95_ms": 739.58,
+        "p50_rtf": 0.0437,
+        "p50_rtfx": 22.91
+      }
+    }
+  },
+  "streaming": {
+    "mode": "streaming",
+    "encoder_path": "artifacts/onnx/encoder_stream.int8.onnx",
+    "bundle_size_mb": 343.88,
+    "chunk_ms": 320.0,
+    "num_chunks": 20,
+    "num_threads": 4,
+    "disable_prepacking": false,
+    "cpu_platform": "x86_64",
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "peak_rss_mb": 1184.99,
+    "rss_delta_mb": 379.58,
+    "chunk_mean_ms": 28.46,
+    "chunk_p50_ms": 28.45,
+    "chunk_p95_ms": 28.73,
+    "e2e_p50_latency_ms": 348.45,
+    "streaming_p50_rtf": 0.0889,
+    "streaming_p50_rtfx": 11.25
+  }
+}
