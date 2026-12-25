@@ -22,6 +22,7 @@ import numpy as np
 import sentencepiece as spm
 import soundfile as sf
 import torch
+from tqdm import tqdm
 
 from clickformer.data.augment import resample_audio
 from clickformer.data.splits import ManifestRecord, read_manifest
@@ -85,21 +86,26 @@ def evaluate_pytorch_model(
     total_audio_sec = 0.0
     total_compute_sec = 0.0
 
-    for rec in records:
+    use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+    for rec in tqdm(records, desc=f"Eval PT {mode}/{head}"):
         wav = _load_wav_16k(rec.audio_path)
         total_audio_sec += float(wav.shape[0]) / 16000.0
         wav_t = torch.from_numpy(wav).unsqueeze(0).to(dev)
 
         t0 = time.perf_counter()
-        enc_out = model.encode(wav_t, chunk_size_frames=chunk_frames)
+        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+            enc_out = model.encode(wav_t, chunk_size_frames=chunk_frames)
 
         if head == "ctc":
-            ctc_logits: torch.Tensor = enc_out["ctc_logits"]  # type: ignore[assignment]
+            ctc_logits: torch.Tensor = enc_out["ctc_logits"].float()  # type: ignore[assignment]
             tok_ids = ctc_greedy_decode_ids(ctc_logits[0], blank_id=model.config.blank_id)
             hyp_text = sp.decode(tok_ids)
         elif head == "tdt":
-            enc_proj: torch.Tensor = enc_out["enc_proj"]  # type: ignore[assignment]
-            lang_probs: torch.Tensor | None = enc_out.get("lang_probs")  # type: ignore[assignment]
+            enc_proj: torch.Tensor = enc_out["enc_proj"].float()  # type: ignore[assignment]
+            lang_probs_raw = enc_out.get("lang_probs")
+            lang_probs: torch.Tensor | None = (
+                lang_probs_raw.float() if isinstance(lang_probs_raw, torch.Tensor) else None
+            )
             booster = PrefixTrieBooster(sp, hotwords, boost_score=boost_score) if hotwords else None
             st_ilmd = (
                 SwitchTriggeredILMDampener(num_langs=int(lang_probs.shape[-1]))
