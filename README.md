@@ -9,7 +9,7 @@
 
 ---
 
-## Headline Results (`v1.0` — `35,000` Steps, `345.5h` Speaker-Disjoint Train)
+## Headline Results (`v1.0`)
 
 Evaluated on **`38,138` speaker-disjoint held-out test utterances (`60.8h`, `0.0%` speaker leakage)** plus zero-shot external benchmarks. Raw JSON reports live in [`results/`](results/).
 
@@ -19,7 +19,7 @@ Evaluated on **`38,138` speaker-disjoint held-out test utterances (`60.8h`, `0.0
 | Held-Out 13-Lang — Clean 16 kHz | Offline TDT | 27,617 | `29.73%` *(micro)* | `8.92%` *(micro)* | — |
 | Held-Out 13-Lang — **8 kHz Telephony** | Offline TDT | 10,521 | **`33.03%`** *(micro)* | **`10.26%`** *(micro)* | Real 8 kHz phone speech (`Lwazi`) |
 | **TDT vs. CTC Ablation (Same Checkpoint)** | Offline Aux-CTC | 38,138 | `48.96%` | `15.16%` | **TDT beat CTC by `-17.72%` abs WER (`-36.2%` rel.)** |
-| **Live `320 ms` Causal Streaming** | Streaming TDT | 38,138 | `47.90%` | `16.50%` | Functional end-to-end; closing gap in `v2.0` |
+| **Live `320 ms` Causal Streaming** | Streaming TDT | 38,138 | `47.90%` | `16.50%` | Functional streaming preview |
 | External Zero-Shot — Sunbird SA (7 langs) | Offline TDT | 2,892 | `46.39%` | `16.72%` | Micro `42.73%` WER / `15.70%` CER (`tsn` `25.06%`) |
 | External Zero-Shot — FLEURS SA (5 langs) | Offline TDT | 3,596 | `49.90%` | `17.92%` | Micro `50.45%` WER / `17.57%` CER (`zul` `13.16%` CER) |
 
@@ -120,12 +120,11 @@ for i in range(0, len(wav), 5120):
 
 ---
 
-## Honest Limitations (`v1.0`) & `v2.0` Roadmap
+## Limitations (`v1.0`)
 
-`v1.0` was trained solo on **`2× RTX 4090` for `35,000` steps (~$16.70)** on `345.5h` of clean speech to validate the architecture end-to-end:
-- **Streaming accuracy gap:** `320 ms` live streaming (`47.9%` WER) currently lags offline TDT (`31.2%`) because `320 ms` chunks saw only `8,750` gradient steps with `0 ms` lookahead.
-- **Early convergence:** `M1`/`M2` residual gates (`click_alpha = 0.0009`, `pitch_gate = -0.017`) barely woke up by `35k` steps, and decoding is currently greedy (`beam=1`).
-- **`ClickFormer-Mini v2.0` (next):** Warm-start from `v1.0` for `120k` steps on `1,500–3,000h+` (full Swivuriso + spontaneous SA speech), `55%` streaming curriculum + `160 ms` lookahead, `M1`/`M2` gate wake-up, and CPU TDT `beam=4` + ILME biasing — targeting **16%–21% offline WER** and **22%–26% live streaming WER**.
+- **Offline vs. Streaming:** Offline TDT is the recommended production mode in `v1.0`. Live `320 ms` streaming is functional end-to-end on CPU, though streaming accuracy currently trails offline TDT.
+- **Formatting & Domains:** Greedy decoding outputs lowercase unpunctuated text; very noisy multi-speaker environments and heavy domain-specific jargon remain challenging.
+- **Next:** Accuracy and streaming improvements are actively underway for future releases.
 
 ---
 
