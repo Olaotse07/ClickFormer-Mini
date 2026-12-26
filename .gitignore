@@ -46,7 +46,8 @@ build/
 *.npy
 *.npz
 
-# OS / IDE
+# OS / IDE / Local Launch Media
 .DS_Store
 .vscode/
 .idea/
+/launch-video/

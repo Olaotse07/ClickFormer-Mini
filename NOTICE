@@ -1,0 +1,60 @@
+ClickFormer-Mini (v1.0)
+Copyright 2026 Olaotse Ntshonono
+
+This work is licensed under the Apache License, Version 2.0 (see LICENSE).
+No raw training audio, transcripts, or upstream dataset files are redistributed
+in this repository or in the accompanying model weights.
+
+===============================================================================
+UPSTREAM MODEL & DATASET ATTRIBUTIONS
+===============================================================================
+
+1. Base Pretrained Weights
+   - OmniASR-CTC-300M-v2 (Meta FAIR / hf-audio)
+     https://huggingface.co/hf-audio/omniasr-ctc-300m-v2
+     License: Apache-2.0
+
+2. Basis Click Speech (Mandatory Section 7 Attribution)
+   - Developed using Basis Click Speech, published by Basis
+     https://huggingface.co/datasets/basis-ai/basis-click-speech
+     License: Basis Data License 1.0 (Free for Commercial Use, No Resale/Redistribution)
+     Note: No Basis source audio, transcripts, or dataset records are redistributed.
+     Downstream users must not attempt to identify, contact, or impersonate
+     participants from Basis Click Speech.
+
+3. Swivuriso / African Next Voices South Africa (DSFSI / University of Pretoria)
+   - https://huggingface.co/datasets/dsfsi-anv/za-african-next-voices-compressed
+     License: CC-BY-4.0 with upstream Non-TTS Use Restriction.
+     IMPORTANT: This model is strictly for Automatic Speech Recognition (ASR).
+     Downstream users must respect the upstream prohibition against using the
+     dataset for text-to-speech (TTS), voice cloning, or voice synthesis.
+
+4. NCHLT Speech Corpus & NCHLT Auxiliary Corpus
+   - https://huggingface.co/datasets/dsfsi-anv/multilingual-nchlt-dataset
+   - https://huggingface.co/datasets/danielshaps/nchlt_speech_zul (and 11 SA language splits)
+     License: CC-BY-3.0 / CC-BY-4.0
+     Attribution: Department of Arts and Culture of the Republic of South Africa (DAC),
+     Council for Scientific and Industrial Research (CSIR), North-West University (NWU),
+     SADiLaR, and DSFSI (University of Pretoria).
+
+5. Lwazi ASR Corpus (8 kHz South African Telephony)
+   - https://huggingface.co/datasets/dsfsi/lwazi-asr-corpus-compressed
+     License: CC-BY-3.0 / CC-BY-2.5 ZA
+     Attribution: Meraka Institute (CSIR), North-West University (NWU), and SADiLaR.
+
+6. Afrivoice V2 — Northern/Zimbabwean Ndebele (`nde`)
+   - https://huggingface.co/datasets/DigitalUmuganda/Afrivoice_V2
+     (ingested via pinned mirror revision `b47ff28e59ef4dd6074c5cb159743c72c23a5379`)
+     License: CC-BY-4.0
+     Attribution: Digital Umuganda.
+
+7. Additional Permissive Training & Augmentation Corpora
+   - Mozilla Common Voice 22.0 (`fsicoli/common_voice_22_0`, CC0-1.0 Public Domain)
+   - LibriSpeech ASR Corpus (`openslr/librispeech_asr`, CC-BY-4.0; Panayotov et al., 2015)
+   - Afrikaans 30s (`andreoosthuizen/afrikaans-30s`, CC-BY-4.0)
+   - MUSAN Noise (`bilguun/musan-noise`, CC-BY-4.0 / Public Domain)
+   - OpenSLR-28 Room Impulse Responses (`EaseZh/rirs_noises`, Apache-2.0)
+
+8. Evaluation-Only Benchmarks (Not Used in Training)
+   - Google FLEURS (`google/fleurs`, CC-BY-4.0)
+   - Sunbird Speech Benchmark (`Sunbird/speech-benchmark`, eval-only)
